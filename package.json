@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "issue-room": "node scripts/issue-room/start.mjs",
     "test": "vitest run",
     "build": "tsc -b && vite build",
     "lint": "eslint . && node scripts/check-ui-spec.mjs && node scripts/check-i18n.mjs",

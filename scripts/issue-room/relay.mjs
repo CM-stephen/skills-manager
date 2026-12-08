@@ -1,0 +1,288 @@
+import { EventEmitter } from "node:events";
+import { mentionedRoomRecipient, unknownRoomMention } from "../../src/lib/issueRoomRouting.ts";
+
+const states = ["working", "waiting", "review", "done"];
+const MAX_MESSAGES = 500;
+const MAX_AGENTS = 12;
+const workerRoles = new Set(["qa", "research", "review"]);
+const initialRoster = [
+  { actor: "you", name: "You", provider: null, state: "working" },
+  { actor: "codex", name: "Codex", provider: "codex", state: "offline" },
+  { actor: "claude", name: "Claude", provider: "claude", state: "offline" },
+];
+
+export function createIssueRoom(saved) {
+  let issue = saved?.issue ?? null;
+  const events = new EventEmitter();
+  const messages = saved?.messages ?? [];
+  const roster = new Map((saved?.roster ?? initialRoster).map(({ actor, name, provider, state, parent, task, issue }) => [
+    actor,
+    { actor, name: name ?? (actor === "you" ? "You" : actor === "codex" ? "Codex" : "Claude"), provider: provider ?? (actor === "you" ? null : actor), state, parent, task, issue },
+  ]));
+  const queue = saved?.queue ?? [];
+  const activity = saved?.activity ?? [];
+
+  function recordActivity(actor, item, state = item.state, detail = item.detail) {
+    activity.push({
+      timestamp: new Date().toISOString(),
+      actor,
+      issueUrl: item.url,
+      label: item.label,
+      state,
+      detail,
+      pr: item.pr,
+    });
+  }
+
+  function parseItem(input) {
+    if (typeof input !== "string") throw new Error("Enter a GitHub issue or pull request URL.");
+    let url;
+    try { url = new URL(input.trim()); } catch { throw new Error("Enter a GitHub issue or pull request URL."); }
+    const match = url.pathname.match(/^\/([\w.-]+)\/([\w.-]+)\/(issues|pull)\/(\d+)\/?$/);
+    if (url.origin !== "https://github.com" || url.username || url.password || !match) {
+      throw new Error("Use a github.com issue or pull request link.");
+    }
+    const canonical = url.origin + "/" + match.slice(1).join("/");
+    return { url: canonical, label: match[1] + "/" + match[2] + " #" + match[4], kind: match[3], number: match[4], repo: match[1] + "/" + match[2] };
+  }
+
+  function setIssue(input) {
+    const item = parseItem(input);
+    if (issue && issue.url !== item.url) throw new Error("This room is already linked to a GitHub item.");
+    issue = { url: item.url, label: item.label, kind: item.kind };
+    events.emit("change");
+    return issue;
+  }
+
+  function addParticipant(rawName, provider) {
+    if (!issue) throw new Error("Link the GitHub issue first.");
+    if (roster.size > MAX_AGENTS) throw new Error("This room already has 12 agent chats.");
+    if (typeof rawName !== "string" || !["codex", "claude"].includes(provider)) throw new Error("Choose Codex or Claude and enter a chat name.");
+    const name = rawName.trim().replace(/\s+/g, " ");
+    const actor = name.toLowerCase().replace(/ +/g, "-");
+    if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(actor) || actor.length < 2 || actor.length > 32) {
+      throw new Error("Use 2–32 letters and numbers, with spaces or hyphens between words.");
+    }
+    if (roster.has(actor) || actor === "all" || actor === "everyone") throw new Error("That chat name is already in use or reserved.");
+    const participant = { actor, name, provider, state: "offline" };
+    roster.set(actor, participant);
+    events.emit("change");
+    return participant;
+  }
+
+  function addIssue(input) {
+    const item = parseItem(input);
+    if (item.kind !== "issues" || !issue || item.repo.toLowerCase() !== parseItem(issue.url).repo.toLowerCase()) {
+      throw new Error("Add an issue from this room’s GitHub repository.");
+    }
+    const existing = queue.find((entry) => entry.url.toLowerCase() === item.url.toLowerCase());
+    if (existing) return existing;
+    if (queue.length >= 100) throw new Error("This room already has 100 issues.");
+    const entry = { url: item.url, label: item.label, owner: null, state: "queued" };
+    queue.push(entry);
+    recordActivity("you", entry);
+    events.emit("change");
+    return entry;
+  }
+
+  function queuedIssue(value) {
+    const item = parseItem(value);
+    return queue.find((entry) => entry.url.toLowerCase() === item.url.toLowerCase());
+  }
+
+  function claimIssue(actor, value) {
+    const participant = roster.get(actor);
+    if (!participant?.provider || participant.parent) throw new Error("Only a lead chat can claim an issue.");
+    const active = queue.find((item) => item.owner === actor && ["working", "waiting"].includes(item.state));
+    if (active && (value === undefined || queuedIssue(value) === active)) return active;
+    if (active) throw new Error("Post a review handoff or finish your current issue before claiming another.");
+    const item = value === undefined ? queue.find((entry) => entry.state === "queued") : queuedIssue(value);
+    if (!item) throw new Error("There is no matching issue in the approved queue.");
+    if (item.state !== "queued") throw new Error("That issue is already claimed.");
+    item.owner = actor;
+    item.state = "working";
+    roster.set(actor, { ...participant, state: "working" });
+    recordActivity(actor, item);
+    events.emit("change");
+    return item;
+  }
+
+  function updateWork(actor, { url, state, pr, detail }) {
+    const item = queuedIssue(url);
+    if (!item || item.owner !== actor || !states.includes(state) || item.state === "done") {
+      throw new Error("Only the assigned lead can update an open issue.");
+    }
+    if (["working", "waiting"].includes(state) && queue.some((entry) => entry !== item && entry.owner === actor && ["working", "waiting"].includes(entry.state))) {
+      throw new Error("Finish or hand off your current issue first.");
+    }
+    let prUrl = item.pr;
+    if (pr) {
+      const candidate = parseItem(pr);
+      if (candidate.kind !== "pull" || candidate.repo.toLowerCase() !== parseItem(item.url).repo.toLowerCase()) {
+        throw new Error("Use a pull request from the same repository.");
+      }
+      prUrl = candidate.url;
+    }
+    if (state === "review" && !prUrl) throw new Error("Include the pull request when handing off work for review.");
+    const detailText = typeof detail === "string" ? detail.trim().slice(0, 240) : item.detail;
+    if (item.state === state && item.pr === prUrl && item.detail === detailText) return item;
+    item.state = state;
+    item.pr = prUrl;
+    item.detail = detailText;
+    if (!queue.some((entry) => entry !== item && entry.owner === actor && ["working", "waiting"].includes(entry.state))) {
+      roster.set(actor, { ...roster.get(actor), state });
+    }
+    recordActivity(actor, item);
+    events.emit("change");
+    return item;
+  }
+
+  function releaseIssue(url) {
+    const item = queuedIssue(url);
+    if (!item || !item.owner || !["working", "waiting"].includes(item.state)) throw new Error("Only claimed work that has not reached review can return to the queue.");
+    item.owner = null;
+    item.state = "queued";
+    item.reviewer = undefined;
+    item.detail = undefined;
+    recordActivity("you", item, "queued", "Returned to the queue.");
+    events.emit("change");
+    return item;
+  }
+
+  function addWorker(parent, role, task, url) {
+    const issue = queuedIssue(url);
+    const lead = roster.get(parent);
+    if (!lead?.provider || lead.parent || !issue || issue.owner !== parent || issue.state === "done") {
+      throw new Error("Delegate from a lead chat on an issue it owns in this room.");
+    }
+    if (!workerRoles.has(role) || typeof task !== "string" || !task.trim() || task.length > 2000) {
+      throw new Error("Choose qa, research or review and describe the task in 1 to 2,000 characters.");
+    }
+    if ([...roster.values()].some((entry) => entry.parent === parent && entry.state === "working")) {
+      throw new Error("This lead already has a worker running.");
+    }
+    if (roster.size > MAX_AGENTS) throw new Error("This room already has 12 agent chats.");
+    const base = role + "-" + parseItem(issue.url).number;
+    let actor = base;
+    for (let suffix = 2; roster.has(actor); suffix++) actor = base + "-" + suffix;
+    const worker = { actor, name: actor, provider: "codex", parent, task: task.trim(), issue: issue.url, state: "working" };
+    roster.set(actor, worker);
+    recordActivity(parent, issue, "working", "Delegated " + role + " to @" + actor + ".");
+    events.emit("change");
+    return worker;
+  }
+
+  function snapshot(after = 0, actor = "you") {
+    return {
+      issue,
+      queue,
+      activity,
+      roster: [...roster.values()],
+      messages: messages.filter((message) => message.seq > after && (
+        actor === "you" || message.from === actor || message.to === "all" || [message.to].flat().includes(actor)
+      )),
+      cursor: messages.at(-1)?.seq ?? 0,
+    };
+  }
+
+  function update(actor, change) {
+    if (!issue) throw new Error("Link the GitHub issue in Skills Manager first.");
+    if (!roster.has(actor)) throw new Error("Unknown participant.");
+    if (change.action === "status") {
+      if (!states.includes(change.state)) throw new Error("Choose working, waiting, review or done.");
+      roster.set(actor, { ...roster.get(actor), state: change.state });
+      events.emit("change");
+      return snapshot(0, actor);
+    }
+    if (change.action !== "post") throw new Error("Unknown room action.");
+    const workerResult = change.kind === "result" && roster.get(actor).parent;
+    if (!["message", "question", "review"].includes(change.kind) && !workerResult) throw new Error("Choose a message, question or review.");
+    if (change.state !== undefined && (!states.includes(change.state) || change.kind !== "message" || change.to !== "all")) {
+      throw new Error("Post status updates to the whole room with a valid status.");
+    }
+    const text = typeof change.text === "string" ? change.text.trim() : "";
+    if (!text || text.length > 4000) throw new Error("Use 1 to 4,000 characters.");
+    const rosterNames = [...roster.values()];
+    const unknown = workerResult ? undefined : unknownRoomMention(text, rosterNames);
+    if (unknown) throw new Error("No chat is named @" + unknown + ".");
+    const reply = change.replyTo === undefined ? undefined
+      : snapshot(change.replyTo - 1, actor).messages.find((message) => message.seq === change.replyTo && message.from !== actor);
+    if (change.replyTo !== undefined && (!reply || (change.kind !== "message" && !workerResult) || change.state !== undefined)) {
+      throw new Error("Reply to a message you received in this room.");
+    }
+    const route = reply?.from ?? (change.to === "all" && change.state === undefined ? mentionedRoomRecipient(text, rosterNames) ?? "all" : change.to);
+    const targets = Array.isArray(route) ? [...new Set(route)] : [route];
+    if (!targets.length || targets.some((target) => target === actor || (target !== "all" && !roster.has(target))) || (targets.length > 1 && targets.includes("all"))) {
+      throw new Error("Choose another participant or the room.");
+    }
+    const to = targets.length === 1 ? targets[0] : targets;
+    if (typeof change.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(change.id)) throw new Error("A message ID is required.");
+    const previous = messages.find((message) => message.from === actor && message.id === change.id);
+    if (previous) {
+      if (previous.text !== text || JSON.stringify(previous.to) !== JSON.stringify(to) || previous.kind !== change.kind || previous.state !== change.state || previous.replyTo !== change.replyTo) throw new Error("That message ID already exists.");
+      return previous;
+    }
+    if (messages.length >= MAX_MESSAGES) throw new Error("This pilot room has reached its message limit.");
+    const message = { seq: (messages.at(-1)?.seq ?? 0) + 1, id: change.id, from: actor, to, kind: change.kind, state: change.state, replyTo: reply?.seq, text, timestamp: new Date().toISOString() };
+    messages.push(message);
+    if (change.kind === "review" && targets.length === 1 && roster.get(to)?.provider) {
+      for (const item of queue) {
+        if (item.owner === actor && item.pr && text.includes(item.pr) && item.state === "review") item.reviewer = to;
+      }
+    }
+    if (actor !== "you") {
+      const current = roster.get(actor);
+      const state = change.state ?? (change.kind === "question" ? "waiting" : change.kind === "review" ? "review" : current.state === "offline" ? "working" : current.state);
+      roster.set(actor, { ...current, state });
+    }
+    events.emit("change");
+    return message;
+  }
+
+  function inbox(actor, after, wait = 0, mode = "messages") {
+    const read = () => {
+      const state = snapshot(after, actor);
+      const addressed = mode !== "messages"
+        ? state.messages.filter((message) => message.from !== actor && message.to !== "all"
+          && (message.from === "you" || (mode === "review-wake" && ["review", "result"].includes(message.kind)))
+          && !message.fetchedBy?.includes(actor))
+        : state.messages.filter((message) => message.from !== actor);
+      return { ...state, addressed };
+    };
+    const initial = read();
+    if (initial.addressed.length || !wait) return Promise.resolve(initial);
+    return new Promise((resolve) => {
+      function finish() {
+        clearTimeout(timer);
+        events.off("change", changed);
+        resolve(read());
+      }
+      function changed() {
+        if (read().addressed.length) finish();
+      }
+      const timer = setTimeout(finish, wait);
+      events.on("change", changed);
+    });
+  }
+
+  function markFetched(actor, addressed) {
+    if (actor === "you") return false;
+    let changed = false;
+    for (const message of addressed) {
+      if ((message.from !== "you" && !["review", "result"].includes(message.kind)) || message.to === "all" || message.fetchedBy?.includes(actor)) continue;
+      message.fetchedBy = [...(message.fetchedBy ?? []), actor];
+      changed = true;
+    }
+    return changed;
+  }
+
+  function acknowledge(actor, seq) {
+    const message = messages.find((entry) => entry.seq === seq && entry.from !== actor && (entry.from === "you" || ["review", "result"].includes(entry.kind))
+      && entry.to !== "all" && [entry.to].flat().includes(actor));
+    if (!message) throw new Error("This chat cannot acknowledge that message.");
+    markFetched(actor, [message]);
+    return { seq, fetched: true };
+  }
+
+  return { snapshot, setIssue, addParticipant, addIssue, claimIssue, updateWork, releaseIssue, addWorker, update, inbox, markFetched, acknowledge };
+}

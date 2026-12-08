@@ -2,6 +2,22 @@
   "app": {
     "name": "Skills Manager"
   },
+  "agentChat": {
+    "title": "智能体对话",
+    "description": "让 Codex 和 Claude 参与同一个对话。",
+    "emptyTitle": "开始对话",
+    "emptyText": "先向任一智能体提问，再将对话交给另一个智能体回复。",
+    "transcript": "对话",
+    "newConversation": "新建对话",
+    "resetMessage": "确定清除当前对话和草稿并重新开始吗？",
+    "you": "你",
+    "waiting": "正在等待 {{agent}} 回复…",
+    "message": "输入消息",
+    "chooseAgent": "选择回复的智能体",
+    "ask": "提问 {{agent}}",
+    "reply": "让 {{agent}} 回复",
+    "sharing": "每次发送都会将当前对话共享给所选的智能体。"
+  },
   "sidebar": {
     "dashboard": "Dashboard",
     "mySkills": "技能库",

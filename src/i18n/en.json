@@ -2,6 +2,22 @@
   "app": {
     "name": "Skills Manager"
   },
+  "agentChat": {
+    "title": "Agent Chat",
+    "description": "Bring Codex and Claude into one conversation.",
+    "emptyTitle": "Start the conversation",
+    "emptyText": "Ask either agent a question. Then send the conversation to the other agent for a reply.",
+    "transcript": "Conversation",
+    "newConversation": "New conversation",
+    "resetMessage": "Start over and clear this conversation and draft?",
+    "you": "You",
+    "waiting": "Waiting for {{agent}}…",
+    "message": "Write a message",
+    "chooseAgent": "Choose who responds",
+    "ask": "Ask {{agent}}",
+    "reply": "Reply with {{agent}}",
+    "sharing": "Each send shares this conversation with the selected agent."
+  },
   "sidebar": {
     "dashboard": "Dashboard",
     "mySkills": "Library",

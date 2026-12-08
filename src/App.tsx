@@ -15,6 +15,8 @@ import { InstallSkills } from "./views/InstallSkills";
 import { Settings } from "./views/Settings";
 import { ProjectDetail } from "./views/ProjectDetail";
 import { Backup } from "./views/Backup";
+import { AgentChat } from "./views/AgentChat";
+import { useAgentChat } from "./hooks/useAgentChat";
 
 function ThemedToaster() {
   const { resolvedTheme } = useThemeContext();
@@ -34,6 +36,7 @@ function ThemedToaster() {
 }
 
 function App() {
+  const agentChat = useAgentChat();
   return (
     <ThemeProvider>
       <AppProvider>
@@ -47,6 +50,7 @@ function App() {
               <Route path="/lobster-workspace" element={<WorkspaceView config={LOBSTER_WORKSPACE_CONFIG} />} />
               <Route path="/lobster-workspace/:agentKey" element={<WorkspaceView config={LOBSTER_WORKSPACE_CONFIG} />} />
               <Route path="/install" element={<InstallSkills />} />
+              <Route path="/agent-chat" element={<AgentChat chat={agentChat} />} />
               <Route path="/backup" element={<Backup />} />
               <Route path="/project/:id" element={<ProjectDetail />} />
               <Route path="/settings" element={<Settings />} />

@@ -1,3 +1,4 @@
+pub mod agent_chat;
 pub mod agent_workspace;
 pub mod browse;
 pub mod git_backup;

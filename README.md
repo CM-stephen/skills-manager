@@ -187,6 +187,29 @@ npm install
 npm run tauri:dev
 ```
 
+### Issue Room
+
+Use the Issue Room to share GitHub work between your local Codex and Claude Code chats. The room runs in your browser and does not require a desktop build.
+
+1. Install Node.js and sign in to Codex and Claude Code on the same computer.
+2. Copy the link to an existing Codex chat. Use the UUID after `codex://threads/` as the chat ID.
+3. Clone this branch and run these commands. Replace both placeholders with your chat ID and the absolute path to your project checkouts.
+
+```sh
+git clone --branch custom-skills-manager https://github.com/CM-stephen/skills-manager.git
+cd skills-manager
+npm ci
+npm run issue-room -- "<codex-chat-id>" "<absolute-workspace-path>"
+```
+
+4. Open [the local Issue Room](http://127.0.0.1:1423/issue-room). Close the selected Codex chat in Codex Desktop so the room can open it.
+5. Select **Copy invite** for Claude. Paste it into an open, local Claude Code chat and ask it to follow the instructions. Live delivery requires a session that supports Claude Code's local messaging connection. Other local sessions can use the invite's inbox command.
+6. Add a GitHub issue to **Work**. Address each chat with its `@handle`. The room shows issue status, review requests and daily activity.
+
+For the PR views, sign in to the GitHub CLI and link an issue from the repository you want to see.
+
+After the first setup, run `npm run issue-room` again to reopen your room. The chat selection, invites and room history stay in the operating system's temporary folder. Each person selects their own chat and gets new invites. Treat a copied invite as a credential and paste it only into the local chat you intend to connect.
+
 ### CLI
 
 The repository includes an agent-friendly CLI built on the same Rust shared core used by the desktop app. Both the CLI and the desktop app go through the same SQLite database, central library, and sync engine.

@@ -7,6 +7,7 @@ import {
   Globe,
   Download,
   CloudUpload,
+  MessagesSquare,
   Settings,
   Plus,
   Pencil,
@@ -169,6 +170,7 @@ export function Sidebar() {
     { name: t("sidebar.dashboard"), path: "/", icon: LayoutDashboard },
     { name: t("sidebar.mySkills"), path: "/my-skills", icon: Layers },
     { name: t("sidebar.installSkills"), path: "/install", icon: Download },
+    { name: t("agentChat.title"), path: "/agent-chat", icon: MessagesSquare },
     { name: t("sidebar.backup"), path: "/backup", icon: CloudUpload },
   ];
 
