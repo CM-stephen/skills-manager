@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Copy, ExternalLink, RefreshCw } from "lucide-react";
+import { recapBullets } from "../lib/issueRoomRecap";
 
 type WorkState = "queued" | "working" | "review" | "waiting" | "done";
 export type RoomActivity = {
@@ -50,6 +51,14 @@ function describeEntry(entry: ScrumEntry) {
   return { actor, state, label };
 }
 
+function recapSummary(entry: ScrumEntry) {
+  const text = entry.type === "ticket" ? entry.activity.detail ?? "" : entry.message.text;
+  const references = entry.type === "ticket"
+    ? [entry.activity.issueUrl, entry.activity.pr].filter(Boolean)
+    : [...new Set(text.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/\d+/g) ?? [])];
+  return { text, references, bullets: recapBullets(text) };
+}
+
 export function ScrumProgress({ activity, messages, names, renderMessage }: {
   activity: RoomActivity[];
   messages: ScrumMessage[];
@@ -78,10 +87,10 @@ export function ScrumProgress({ activity, messages, names, renderMessage }: {
   async function copyDay(day: string, updates: ScrumEntry[]) {
     const lines = updates.map((entry) => {
       const { actor, label } = describeEntry(entry);
-      const text = entry.type === "ticket"
-        ? [entry.activity.label, entry.activity.issueUrl, entry.activity.pr, entry.activity.detail].filter(Boolean).join(" · ")
-        : entry.message.text;
-      return "- " + (names[actor] ?? actor) + " · " + label + "\n  " + text.replace(/\r?\n/g, "\n  ");
+      const summary = recapSummary(entry);
+      const title = (names[actor] ?? actor) + " · " + label;
+      return ["- " + [title, ...summary.references, summary.bullets[0]].filter(Boolean).join(" · "),
+        ...summary.bullets.slice(1).map((bullet) => "  - " + bullet)].join("\n");
     });
     try {
       await navigator.clipboard.writeText([day, "", ...lines].join("\n"));
@@ -94,7 +103,7 @@ export function ScrumProgress({ activity, messages, names, renderMessage }: {
   return (
     <section className="min-w-0" aria-labelledby="room-scrum-title">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-4 py-3 sm:px-5">
-        <h2 id="room-scrum-title" className="text-[14px] font-semibold text-primary">Daily activity</h2>
+        <h2 id="room-scrum-title" className="text-[14px] font-semibold text-primary">Daily recap</h2>
         <label className="flex min-h-11 cursor-pointer items-center gap-2 text-[13px] text-secondary sm:min-h-9">
           <input type="checkbox" checked={blockersOnly} onChange={(event) => setBlockersOnly(event.target.checked)}
             className="size-4 accent-emerald-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" />
@@ -114,7 +123,7 @@ export function ScrumProgress({ activity, messages, names, renderMessage }: {
                 <button type="button" aria-label={"Copy update for " + day}
                   className="inline-flex min-h-11 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-accent-light hover:underline focus-visible:ring-2 focus-visible:ring-accent sm:min-h-8"
                   onClick={() => void copyDay(day, updates)}>
-                  <Copy aria-hidden="true" className="size-3.5" /> Copy update
+                  <Copy aria-hidden="true" className="size-3.5" /> Copy recap
                 </button>
               </div>
               {copyStatus?.day === day && <p role="status" className="text-[12px] text-muted">{copyStatus.copied ? "Update copied." : "Could not copy the update."}</p>}
@@ -122,6 +131,7 @@ export function ScrumProgress({ activity, messages, names, renderMessage }: {
                 {updates.map((entry, index) => {
                   const timestamp = entryTimestamp(entry);
                   const { actor, state, label } = describeEntry(entry);
+                  const { text, bullets } = recapSummary(entry);
                   return (
                     <li key={entry.type === "message" ? "message-" + entry.message.seq : "ticket-" + timestamp + "-" + index} className="py-3 last:pb-0">
                       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-[12px]">
@@ -129,15 +139,23 @@ export function ScrumProgress({ activity, messages, names, renderMessage }: {
                         <span className={state === "waiting" ? "font-semibold text-amber-800 dark:text-amber-300" : "text-muted"}>{label}</span>
                         <time className="ml-auto whitespace-nowrap text-muted" dateTime={timestamp}>{timeFormat.format(new Date(timestamp))}</time>
                       </div>
-                      {entry.type === "ticket" ? (
-                        <>
-                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[13px]">
-                            <a href={entry.activity.issueUrl} target="_blank" rel="noreferrer" className={"break-words " + linkStyle}>{entry.activity.label}</a>
-                            {entry.activity.pr && <a href={entry.activity.pr} target="_blank" rel="noreferrer" className={linkStyle}>{entry.activity.pr.replace(/^.*\/pull\/(\d+)$/, "PR #$1")}</a>}
-                          </div>
-                          {entry.activity.detail && renderMessage(entry.activity.detail)}
-                        </>
-                      ) : renderMessage(entry.message.text)}
+                      {entry.type === "ticket" && (
+                        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[13px]">
+                          <a href={entry.activity.issueUrl} target="_blank" rel="noreferrer" className={"break-words " + linkStyle}>{entry.activity.label}</a>
+                          {entry.activity.pr && <a href={entry.activity.pr} target="_blank" rel="noreferrer" className={linkStyle}>{entry.activity.pr.replace(/^.*\/pull\/(\d+)$/, "PR #$1")}</a>}
+                        </div>
+                      )}
+                      {bullets.length > 0 && (
+                        <ul className="mt-1 list-disc space-y-0.5 pl-4 text-secondary">
+                          {bullets.map((bullet) => <li key={bullet}>{renderMessage(bullet)}</li>)}
+                        </ul>
+                      )}
+                      {text && (bullets.length > 1 || bullets[0] !== text.trim()) && (
+                        <details className="mt-1">
+                          <summary className="min-h-8 cursor-pointer py-1.5 text-[12px] text-muted hover:text-secondary">Full update</summary>
+                          {renderMessage(text)}
+                        </details>
+                      )}
                     </li>
                   );
                 })}
