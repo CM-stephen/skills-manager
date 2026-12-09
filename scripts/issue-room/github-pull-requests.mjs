@@ -6,7 +6,8 @@ const day = 24 * 60 * 60 * 1000;
 const maxPages = 20;
 const maxReadTime = 25000;
 const query = `
-  query RoomPullRequests($owner: String!, $name: String!, $state: PullRequestState!, $cursor: String) {
+  query RoomPullRequests($owner: String!, $name: String!, $state: PullRequestState!, $cursor: String, $open: Boolean!) {
+    viewer { login }
     repository(owner: $owner, name: $name) {
       pullRequests(first: 100, after: $cursor, states: [$state], orderBy: {field: UPDATED_AT, direction: DESC}) {
         pageInfo { hasNextPage endCursor }
@@ -14,7 +15,16 @@ const query = `
           number title url isDraft updatedAt mergedAt
           author { login }
           comments(first: 1) { totalCount }
-          reviewThreads(first: 1) { totalCount }
+          reviewThreads(first: 12) @include(if: $open) {
+            totalCount
+            nodes { isResolved }
+            pageInfo { hasNextPage }
+          }
+          mergeable @include(if: $open)
+          mergeStateStatus @include(if: $open)
+          reviewDecision @include(if: $open)
+          reviewRequests(first: 1) @include(if: $open) { totalCount }
+          commits(last: 1) @include(if: $open) { nodes { commit { statusCheckRollup { state } } } }
         }
       }
     }
@@ -31,7 +41,14 @@ function githubPr(node) {
     updatedAt: node.updatedAt,
     mergedAt: node.mergedAt,
     comments: node.comments.totalCount,
-    reviewThreads: node.reviewThreads.totalCount,
+    reviewThreads: node.reviewThreads?.totalCount ?? 0,
+    reviewDecision: node.reviewDecision ?? null,
+    reviewsRequested: node.reviewRequests?.totalCount ?? 0,
+    mergeable: node.mergeable ?? null,
+    mergeState: node.mergeStateStatus ?? null,
+    checks: node.commits?.nodes[0]?.commit?.statusCheckRollup?.state ?? null,
+    unresolvedThreads: Boolean(node.reviewThreads?.nodes.some((thread) => thread?.isResolved === false)),
+    moreThreads: Boolean(node.reviewThreads?.pageInfo.hasNextPage),
   };
 }
 
@@ -40,7 +57,7 @@ async function pullRequestPage({ owner, name, state, cursor, deadline }) {
   if (remaining <= 0) throw new Error("GitHub did not return the pull requests in time. Try refreshing.");
   const args = [
     "api", "graphql", "--hostname", "github.com", "-f", "query=" + query,
-    "-f", "owner=" + owner, "-f", "name=" + name, "-f", "state=" + state,
+    "-f", "owner=" + owner, "-f", "name=" + name, "-f", "state=" + state, "-F", "open=" + (state === "OPEN"),
   ];
   if (cursor) args.push("-f", "cursor=" + cursor);
   let stdout;
@@ -59,10 +76,12 @@ async function pullRequestPage({ owner, name, state, cursor, deadline }) {
   try {
     const result = JSON.parse(stdout);
     const page = result.data.repository.pullRequests;
-    if (result.errors?.length || !Array.isArray(page.nodes) || typeof page.pageInfo.hasNextPage !== "boolean") {
+    const login = result.data.viewer?.login;
+    if (result.errors?.length || !Array.isArray(page.nodes) || typeof page.pageInfo.hasNextPage !== "boolean"
+      || typeof login !== "string" || !login) {
       throw new Error("Invalid pull request page.");
     }
-    return page;
+    return { ...page, login: login.toLowerCase() };
   } catch {
     throw new Error("GitHub returned incomplete pull request data. Try refreshing.");
   }
@@ -72,9 +91,9 @@ async function listPullRequests({ owner, name, state, since, deadline }) {
   const rows = new Map();
   let cursor;
   for (let index = 0; index < maxPages; index++) {
-    const { nodes, pageInfo } = await pullRequestPage({ owner, name, state, cursor, deadline });
+    const { nodes, pageInfo, login } = await pullRequestPage({ owner, name, state, cursor, deadline });
     for (const node of nodes) {
-      if (!node || (since && (!node.mergedAt || Date.parse(node.mergedAt) < since))) continue;
+      if (node?.author?.login?.toLowerCase() !== login || (since && (!node.mergedAt || Date.parse(node.mergedAt) < since))) continue;
       if (!rows.has(node.number)) rows.set(node.number, githubPr(node));
     }
     // A merge updates its pull request, so older updates cannot contain newer merges.
@@ -103,4 +122,21 @@ export async function readPullRequests(repository, { now = new Date(), scope = "
     open,
     merged,
   };
+}
+
+export async function readIssueTitles(repository, numbers) {
+  const [owner, name] = repository.split("/");
+  const ids = [...new Set(numbers)];
+  if (!ids.length || ids.length > 100 || ids.some((id) => !Number.isSafeInteger(id) || id < 1)) return {};
+  const fields = ids.map((id) => `issue${id}: issue(number:${id}) { title }`).join(" ");
+  const { stdout } = await run("gh", [
+    "api", "graphql", "--hostname", "github.com", "-f",
+    "query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){" + fields + "}}",
+    "-f", "owner=" + owner, "-f", "name=" + name,
+  ], { windowsHide: true, timeout: 10000, maxBuffer: 128 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: "1" } });
+  const result = JSON.parse(stdout).data?.repository;
+  return Object.fromEntries(ids.flatMap((id) => {
+    const title = result?.["issue" + id]?.title;
+    return typeof title === "string" ? [["https://github.com/" + repository + "/issues/" + id, title]] : [];
+  }));
 }

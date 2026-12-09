@@ -26,6 +26,10 @@ let nextId = 0;
 let activeTurn;
 let stopped;
 let heartbeat;
+let receiverState = "waiting";
+let activity = "idle";
+let lastReport = Promise.resolve();
+const workItems = new Set(["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "collabAgentToolCall"]);
 const shutdown = new AbortController();
 
 function stop(error) {
@@ -53,9 +57,27 @@ lines.on("line", (line) => {
   if (frame.id !== undefined && frame.method) {
     write({ id: frame.id, error: { code: -32601, message: "This room connection cannot approve or answer an interactive request." } });
     console.error("The Codex chat needs interactive input.");
+    if (activeTurn) {
+      activeTurn.blocked = true;
+      setActivity("blocked");
+    }
     return;
   }
   pending.get(frame.id)?.(frame);
+  if (frame.method === "item/started" && frame.params.threadId === threadId && activeTurn) {
+    const { item } = frame.params;
+    if (workItems.has(item.type)) {
+      activeTurn.work.add(item.id);
+      if (!activeTurn.blocked) setActivity("working");
+    }
+  }
+  if (frame.method === "item/completed" && frame.params.threadId === threadId && activeTurn) {
+    const { item, turnId } = frame.params;
+    if (activeTurn.work.delete(item.id) && !activeTurn.work.size && !activeTurn.blocked) setActivity("thinking");
+    if (item.type === "agentMessage" && item.phase !== "commentary" && typeof item.text === "string") {
+      activeTurn.answers.set(turnId, item.text);
+    }
+  }
   if (frame.method === "turn/completed" && frame.params.threadId === threadId && activeTurn) {
     activeTurn.result = frame.params.turn;
     activeTurn.notify?.();
@@ -101,18 +123,30 @@ async function acquireChat() {
   }
 }
 
-function setReceiverState(state) {
-  clearInterval(heartbeat);
-  const report = () => {
-    void fetch(origin + "/api/room", {
+function reportPresence() {
+  const body = JSON.stringify({ action: "receiver_" + receiverState, activity });
+  lastReport = lastReport.then(async () => {
+    const response = await fetch(origin + "/api/room", {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "receiver_" + state }),
+      body,
       signal: AbortSignal.timeout(5000),
-    }).then((response) => response.body?.cancel()).catch(() => {});
-  };
-  report();
-  heartbeat = setInterval(report, 15000);
+    });
+    await response.body?.cancel();
+  }).catch(() => {});
+}
+
+function setActivity(next) {
+  if (activity === next) return;
+  activity = next;
+  reportPresence();
+}
+
+function setReceiverState(state) {
+  receiverState = state;
+  clearInterval(heartbeat);
+  reportPresence();
+  heartbeat = setInterval(reportPresence, 15000);
   heartbeat.unref();
 }
 
@@ -134,18 +168,39 @@ async function acknowledge(seq) {
 }
 
 async function deliver(message) {
-  const turn = {};
+  const turn = { answers: new Map(), work: new Set(), blocked: false };
   activeTurn = turn;
+  setActivity("thinking");
   const sender = message.from === "you" ? "the room owner" : "@" + message.from;
   const text = "Room message #" + message.seq + " from " + sender + " in Skills Manager. "
-    + "Use the existing room invite to reply to message #" + message.seq + " in the room.\n\n" + message.text;
+    + "Your final answer will appear as your reply in the room. Use the room invite for progress, ticket actions and review requests.\n\n" + message.text;
   const started = await rpc("turn/start", { threadId, input: [{ type: "text", text }] });
   await acknowledge(message.seq).catch(() => console.error("Could not record the acceptance of room message #" + message.seq + "."));
   if (stopped) throw stopped;
   if (!turn.result) await new Promise((resolve, reject) => { turn.notify = resolve; turn.reject = reject; });
   activeTurn = undefined;
+  setActivity(turn.blocked || turn.result.status === "failed" ? "blocked" : "idle");
   console.log("Room message #" + message.seq + " reached the existing Codex chat. Turn " + turn.result.status + ".");
   if (started.turn.id !== turn.result.id) throw new Error("An unexpected Codex turn completed.");
+  const answer = turn.answers.get(started.turn.id)?.trim();
+  if (!answer || turn.result.status !== "completed") return;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(origin + "/api/room", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "receiver_reply", seq: message.seq, text: answer.slice(0, 4000) }),
+        signal: AbortSignal.timeout(5000),
+      });
+      await res.body?.cancel();
+      if (res.ok) return;
+      if (res.status < 500) break;
+    } catch {
+      if (stopped) break;
+    }
+    if (attempt < 2) await delay(500);
+  }
+  console.error("Could not return the Codex answer to room message #" + message.seq + ".");
 }
 
 try {

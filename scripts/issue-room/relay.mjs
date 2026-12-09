@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mentionedRoomRecipient, unknownRoomMention } from "../../src/lib/issueRoomRouting.ts";
 
@@ -78,10 +79,15 @@ export function createIssueRoom(saved) {
     const existing = queue.find((entry) => entry.url.toLowerCase() === item.url.toLowerCase());
     if (existing) return existing;
     if (queue.length >= 100) throw new Error("This room already has 100 issues.");
+    if (messages.length >= MAX_MESSAGES) throw new Error("This pilot room has reached its message limit.");
     const entry = { url: item.url, label: item.label, owner: null, state: "queued" };
     queue.push(entry);
     recordActivity("you", entry);
-    events.emit("change");
+    update("you", {
+      action: "post", kind: "message", id: randomUUID(), to: "all",
+      text: "Queued " + entry.url + "\nCheck the queue before acting. If you are free and the issue is still unclaimed, claim this issue by URL. "
+        + "Reply to this message in Issue Room with whether you claimed it or why you are leaving it queued. Continue any work you already own.",
+    }, true);
     return entry;
   }
 
@@ -137,16 +143,82 @@ export function createIssueRoom(saved) {
     return item;
   }
 
-  function releaseIssue(url) {
+  function releaseIssue(url, actor = "you", detail = "Returned to the queue.") {
     const item = queuedIssue(url);
     if (!item || !item.owner || !["working", "waiting"].includes(item.state)) throw new Error("Only claimed work that has not reached review can return to the queue.");
     item.owner = null;
     item.state = "queued";
     item.reviewer = undefined;
+    item.review = undefined;
     item.detail = undefined;
-    recordActivity("you", item, "queued", "Returned to the queue.");
+    recordActivity(actor, item, "queued", detail);
     events.emit("change");
     return item;
+  }
+
+  function handoffWork(actor, { url, pr, commit, detail }, reviewer) {
+    const item = queuedIssue(url);
+    if (!item || item.owner !== actor || item.state === "done") throw new Error("Only the assigned lead can hand off an open issue.");
+    const candidate = parseItem(pr);
+    if (candidate.kind !== "pull" || candidate.repo.toLowerCase() !== parseItem(item.url).repo.toLowerCase()) {
+      throw new Error("Use a pull request from the same repository.");
+    }
+    if (typeof commit !== "string" || !/^[a-f0-9]{40}$/i.test(commit)) throw new Error("Use the full 40-character commit SHA.");
+    if (typeof detail !== "string" || !detail.trim() || detail.length > 1000) throw new Error("Summarize checks and review focus in 1 to 1,000 characters.");
+    const lead = roster.get(reviewer);
+    if (!lead?.provider || lead.parent || reviewer === actor) throw new Error("Connect another lead chat to review this pull request.");
+    const revision = commit.toLowerCase();
+    const id = "review-" + createHash("sha256").update(JSON.stringify([item.url, candidate.url, revision])).digest("hex").slice(0, 32);
+    if (messages.some((entry) => entry.from === actor && entry.id === id)) return item;
+    update(actor, {
+      action: "post", kind: "review", id, to: reviewer,
+      text: "Review " + item.url + " in " + candidate.url + " at " + revision + ".\n\n" + detail.trim()
+        + "\n\nPost an approved or changes verdict with the issue URL and this commit SHA.",
+    }, true);
+    item.reviewer = reviewer;
+    item.review = { pr: candidate.url, commit: revision };
+    return updateWork(actor, { url, pr: candidate.url, state: "review", detail: "Review requested at " + revision.slice(0, 9) + ". " + detail.trim() });
+  }
+
+  function recordVerdict(actor, { url, commit, verdict, detail }) {
+    const item = queuedIssue(url);
+    if (!item?.review || item.reviewer !== actor || item.state !== "review") throw new Error("Only the assigned reviewer can record a verdict for an active handoff.");
+    if (typeof commit !== "string" || item.review.commit !== commit.toLowerCase() || item.review.pr !== item.pr) {
+      throw new Error("Review the current commit before recording a verdict.");
+    }
+    if (!["approved", "changes"].includes(verdict) || typeof detail !== "string" || !detail.trim() || detail.length > 1000) {
+      throw new Error("Choose approved or changes and explain the result in 1 to 1,000 characters.");
+    }
+    if (item.review.verdict === verdict && item.review.detail === detail.trim()) return item;
+    const summary = verdict === "approved" ? "Approved in room. Waiting for checks and merge." : "Changes requested.";
+    update(actor, {
+      action: "post", kind: "result", id: randomUUID(), to: item.owner,
+      text: [summary, item.url, item.pr, item.review.commit, detail.trim()].join("\n"),
+    }, true);
+    Object.assign(item.review, { verdict, detail: detail.trim() });
+    item.detail = (summary + " " + detail.trim()).slice(0, 240);
+    recordActivity(actor, item);
+    events.emit("change");
+    return item;
+  }
+
+  function yieldWork(actor, { url, detail }, nextLead) {
+    const item = queuedIssue(url);
+    if (!item || item.owner !== actor || !["working", "waiting"].includes(item.state)) {
+      throw new Error("Only the assigned lead can release its active issue.");
+    }
+    if (item.pr) throw new Error("Hand off the open pull request before releasing this issue.");
+    if (typeof detail !== "string" || !detail.trim() || detail.length > 1000) throw new Error("Explain where work stopped in 1 to 1,000 characters.");
+    if (nextLead) {
+      const participant = roster.get(nextLead);
+      if (!participant?.provider || participant.parent || nextLead === actor) throw new Error("Choose another lead for the handoff.");
+      update(actor, {
+        action: "post", kind: "result", id: randomUUID(), to: nextLead,
+        text: "Released " + item.url + " to the approved queue. Claim it before starting work.\n\n" + detail.trim(),
+      }, true);
+    }
+    roster.set(actor, { ...roster.get(actor), state: "waiting" });
+    return releaseIssue(url, actor, ("Released work. " + detail.trim()).slice(0, 240));
   }
 
   function addWorker(parent, role, task, url) {
@@ -185,7 +257,7 @@ export function createIssueRoom(saved) {
     };
   }
 
-  function update(actor, change) {
+  function update(actor, change, workflowNotice = false) {
     if (!issue) throw new Error("Link the GitHub issue in Skills Manager first.");
     if (!roster.has(actor)) throw new Error("Unknown participant.");
     if (change.action === "status") {
@@ -195,7 +267,7 @@ export function createIssueRoom(saved) {
       return snapshot(0, actor);
     }
     if (change.action !== "post") throw new Error("Unknown room action.");
-    const workerResult = change.kind === "result" && roster.get(actor).parent;
+    const workerResult = change.kind === "result" && (workflowNotice || roster.get(actor).parent);
     if (!["message", "question", "review"].includes(change.kind) && !workerResult) throw new Error("Choose a message, question or review.");
     if (change.state !== undefined && (!states.includes(change.state) || change.kind !== "message" || change.to !== "all")) {
       throw new Error("Post status updates to the whole room with a valid status.");
@@ -203,21 +275,25 @@ export function createIssueRoom(saved) {
     const text = typeof change.text === "string" ? change.text.trim() : "";
     if (!text || text.length > 4000) throw new Error("Use 1 to 4,000 characters.");
     const rosterNames = [...roster.values()];
-    const unknown = workerResult ? undefined : unknownRoomMention(text, rosterNames);
+    const unknown = workerResult || workflowNotice ? undefined : unknownRoomMention(text, rosterNames);
     if (unknown) throw new Error("No chat is named @" + unknown + ".");
     const reply = change.replyTo === undefined ? undefined
       : snapshot(change.replyTo - 1, actor).messages.find((message) => message.seq === change.replyTo && message.from !== actor);
     if (change.replyTo !== undefined && (!reply || (change.kind !== "message" && !workerResult) || change.state !== undefined)) {
       throw new Error("Reply to a message you received in this room.");
     }
-    const route = reply?.from ?? (change.to === "all" && change.state === undefined ? mentionedRoomRecipient(text, rosterNames) ?? "all" : change.to);
+    const broadcast = actor === "you" && change.kind === "message" && change.to === "all";
+    const defaultRoute = broadcast ? rosterNames.filter((entry) => entry.provider && !entry.parent).map((entry) => entry.actor) : "all";
+    const prior = messages.find((message) => message.from === actor && message.id === change.id);
+    const route = reply?.from ?? (change.to === "all" && change.state === undefined
+      ? mentionedRoomRecipient(text, rosterNames) ?? (broadcast && prior ? prior.to : defaultRoute) : change.to);
     const targets = Array.isArray(route) ? [...new Set(route)] : [route];
     if (!targets.length || targets.some((target) => target === actor || (target !== "all" && !roster.has(target))) || (targets.length > 1 && targets.includes("all"))) {
       throw new Error("Choose another participant or the room.");
     }
     const to = targets.length === 1 ? targets[0] : targets;
     if (typeof change.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(change.id)) throw new Error("A message ID is required.");
-    const previous = messages.find((message) => message.from === actor && message.id === change.id);
+    const previous = prior;
     if (previous) {
       if (previous.text !== text || JSON.stringify(previous.to) !== JSON.stringify(to) || previous.kind !== change.kind || previous.state !== change.state || previous.replyTo !== change.replyTo) throw new Error("That message ID already exists.");
       return previous;
@@ -227,7 +303,7 @@ export function createIssueRoom(saved) {
     messages.push(message);
     if (change.kind === "review" && targets.length === 1 && roster.get(to)?.provider) {
       for (const item of queue) {
-        if (item.owner === actor && item.pr && text.includes(item.pr) && item.state === "review") item.reviewer = to;
+        if (!item.review && item.owner === actor && item.pr && text.includes(item.pr) && item.state === "review") item.reviewer = to;
       }
     }
     if (actor !== "you") {
@@ -284,5 +360,15 @@ export function createIssueRoom(saved) {
     return { seq, fetched: true };
   }
 
-  return { snapshot, setIssue, addParticipant, addIssue, claimIssue, updateWork, releaseIssue, addWorker, update, inbox, markFetched, acknowledge };
+  function mirrorReply(actor, seq, text) {
+    const source = messages.find((entry) => entry.seq === seq && entry.from !== actor && [entry.to].flat().includes(actor));
+    if (!source || roster.get(actor)?.provider !== "codex" || roster.get(actor)?.parent
+      || (source.from !== "you" && !["review", "result"].includes(source.kind))) {
+      throw new Error("Only the receiving Codex chat can return this answer.");
+    }
+    const existing = messages.find((entry) => entry.from === actor && entry.replyTo === seq);
+    return existing ?? update(actor, { action: "post", id: "codex-reply-" + seq, kind: "message", replyTo: seq, text }, true);
+  }
+
+  return { snapshot, setIssue, addParticipant, addIssue, claimIssue, updateWork, handoffWork, recordVerdict, yieldWork, releaseIssue, addWorker, update, inbox, markFetched, acknowledge, mirrorReply };
 }

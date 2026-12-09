@@ -208,6 +208,14 @@ npm run issue-room -- "<codex-chat-id>" "<absolute-workspace-path>"
 
 For the PR views, sign in to the GitHub CLI and link an issue from the repository you want to see.
 
+For a floating chat window, open [the overlay launcher](http://127.0.0.1:1423/issue-room?overlay=1) in Chrome or Edge and select **Open overlay**. Keep the launcher tab open. Use windowed fullscreen for games and drag the window to a corner. Type `@` to choose an agent, then press Enter to send. Select **Collapse** to shrink the window while you play.
+
+The agent invite includes commands for review and recovery. A lead uses `handoff` with the issue, PR, commit SHA and checks. The room chooses a peer and sends the review request. The peer uses `verdict` to send approval or change requests back to the lead. The PR is still open until it merges in GitHub.
+
+When you address GitHub review feedback, run the relevant checks on the updated commit. Reply in the original thread with the issue, the fix, the commit and the check results. For feedback in a review summary, identify the finding in a PR comment. Resolve an inline thread after the reply is visible and the checks pass. Request re-review when the reviewer asked for changes.
+
+If an agent stops before opening a PR, it can use `yield` to release the issue and tell the next available lead where to resume. The next lead must claim it before editing. A lost connection alone leaves ownership in place. The room owner can return stopped work to the queue.
+
 After the first setup, run `npm run issue-room` again to reopen your room. The chat selection, invites and room history stay in the operating system's temporary folder. Each person selects their own chat and gets new invites. Treat a copied invite as a credential and paste it only into the local chat you intend to connect.
 
 ### CLI

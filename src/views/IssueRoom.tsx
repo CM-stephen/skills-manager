@@ -1,10 +1,13 @@
 import { Children, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, Copy, ExternalLink, Plus, Reply, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
+import { useRoomChime } from "../hooks/useRoomChime";
 import { mentionedRoomRecipient, unknownRoomMention, type RoomRecipient } from "../lib/issueRoomRouting";
 import { PullRequestProgress, ScrumProgress, type RoomActivity } from "./IssueRoomProgress";
+import { IssueRoomWork, type WorkItem } from "./IssueRoomWork";
 
 type State = "offline" | "working" | "waiting" | "review" | "done";
+type Activity = "idle" | "thinking" | "working" | "blocked";
 type Participant = {
   actor: string;
   name?: string;
@@ -13,15 +16,7 @@ type Participant = {
   parent?: string;
   task?: string;
   connection?: "connected" | "waiting" | "offline";
-};
-type WorkItem = {
-  url: string;
-  label: string;
-  owner: string | null;
-  state: "queued" | "working" | "review" | "waiting" | "done";
-  pr?: string;
-  detail?: string;
-  reviewer?: string;
+  activity?: Activity;
 };
 type Message = { seq: number; from: string; to: RoomRecipient; kind: "message" | "question" | "review" | "result"; state?: WorkItem["state"]; text: string; timestamp: string; fetchedBy?: string[]; replyTo?: number };
 type Room = {
@@ -30,30 +25,26 @@ type Room = {
   messages: Message[];
   invites?: Record<string, string>;
   queue?: WorkItem[];
+  issueTitles?: Record<string, string>;
   activity?: RoomActivity[];
 };
 
 const roomViews = [
+  { id: "work", label: "Work" },
   { id: "chat", label: "Chat" },
-  { id: "scrum", label: "Scrum" },
   { id: "pulls", label: "Pull requests" },
 ] as const;
 type RoomView = typeof roomViews[number]["id"];
 
 const defaultNames: Record<string, string> = { you: "You", codex: "Codex", claude: "Claude", all: "Everyone" };
-const statusNames: Record<State, string> = {
-  offline: "Not joined",
-  working: "Working",
-  waiting: "Waiting for reply",
-  review: "Ready for review",
-  done: "Done",
-};
-const statusColor: Record<State, string> = {
-  offline: "bg-border",
-  working: "bg-accent",
-  waiting: "bg-amber-500",
-  review: "bg-sky-500",
-  done: "bg-emerald-500",
+const activityLabels = {
+  idle: { label: "Idle", dot: "bg-zinc-500" },
+  thinking: { label: "Thinking", dot: "bg-sky-500" },
+  working: { label: "Working", dot: "bg-accent-light" },
+  blocked: { label: "Blocked", dot: "bg-amber-500" },
+  offline: { label: "Offline", dot: "bg-zinc-500" },
+  connecting: { label: "Connecting", dot: "bg-zinc-500" },
+  unknown: { label: "Activity unverified", dot: "bg-zinc-500" },
 };
 const queueStatus: Record<WorkItem["state"], string> = {
   queued: "Unclaimed",
@@ -62,11 +53,19 @@ const queueStatus: Record<WorkItem["state"], string> = {
   waiting: "Blocked",
   done: "Done",
 };
-const connectionStatus: Record<NonNullable<Participant["connection"]>, string> = {
-  connected: "Connected",
-  waiting: "Waiting to connect",
-  offline: "Offline",
-};
+
+function AgentActivity({ agent }: { agent: Participant }) {
+  const key = agent.connection === "offline" ? "offline"
+    : agent.connection === "waiting" ? "connecting" : agent.activity ?? "unknown";
+  const { label, dot } = activityLabels[key];
+  return <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] text-secondary">
+    <span aria-hidden="true" className={"size-1.5 rounded-full " + dot} />{label}
+  </span>;
+}
+
+function AgentPullRequest({ url }: { url: string }) {
+  return <a href={url} target="_blank" rel="noreferrer" className={messageLinkStyle}>PR #{url.split("/").at(-1)}</a>;
+}
 
 async function requestRoom<T>(token: string, data?: Record<string, unknown>) {
   const response = await fetch("/api/room", {
@@ -250,9 +249,15 @@ function WorkQueue({ items, names, onAdd, onRelease }: {
   );
 }
 
-export function IssueRoom({ token, invites = {} }: { token: string; invites?: Record<string, string> }) {
+export function IssueRoom({ token, invites = {}, overlay }: {
+  token: string;
+  invites?: Record<string, string>;
+  overlay?: { document: Document; collapsed: boolean };
+}) {
   const [room, setRoom] = useState<Room | null>(null);
-  const [view, setView] = useState<RoomView>("chat");
+  const roomWindow = overlay?.document.defaultView ?? window;
+  useRoomChime(room?.messages, roomWindow);
+  const [view, setView] = useState<RoomView>(overlay ? "chat" : "work");
   const [issueUrl, setIssueUrl] = useState("");
   const [draft, setDraft] = useState("");
   const [caret, setCaret] = useState<number | null>(null);
@@ -270,8 +275,10 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
   const [chatError, setChatError] = useState<string | null>(null);
   const [inviteText, setInviteText] = useState<string | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
+  const roomPage = useRef<HTMLElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const optionList = useRef<HTMLUListElement>(null);
+  const replyFromWork = useRef(false);
   const nextMessageId = useRef<string | null>(null);
   const priorCount = useRef(0);
   const roster = (room?.roster ?? []).map((participant) => ({
@@ -279,7 +286,14 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
     name: participant.name ?? defaultNames[participant.actor] ?? participant.actor,
   }));
   const agents = roster.filter(({ actor }) => actor !== "you");
+  const queue = room?.queue ?? [];
+  const latestWork = [...queue].reverse();
+  const pullRequestFor = (actor: string) => latestWork.find((item) =>
+    item.pr && item.state !== "done" && (item.owner === actor || item.reviewer === actor));
   const messagesBySequence = new Map(room?.messages.map((message) => [message.seq, message]));
+  const answered = new Set(room?.messages.flatMap(({ from, replyTo }) => from === "you" && replyTo !== undefined ? [replyTo] : []));
+  const decisions = (room?.messages ?? []).filter(({ kind, to, seq }) =>
+    kind === "question" && [to].flat().includes("you") && !answered.has(seq)).reverse();
   const roomInvites = room?.invites ?? invites;
   const issue = room?.issue;
   const names = { ...defaultNames, ...Object.fromEntries(roster.map(({ actor, name }) => [actor, name])) };
@@ -311,22 +325,32 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
       } catch (error) {
         if (active) setLoadError(error instanceof Error ? error.message : String(error));
       } finally {
-        if (active) timer = setTimeout(refresh, 1300);
+        if (active) timer = roomWindow.setTimeout(refresh, 1300);
       }
     }
     void refresh();
-    return () => { active = false; clearTimeout(timer); };
-  }, [token]);
+    return () => { active = false; roomWindow.clearTimeout(timer); };
+  }, [token, roomWindow]);
 
   useEffect(() => {
-    if (view !== "chat") return;
+    if (view !== "chat" || overlay?.collapsed) return;
     const count = room?.messages.length ?? 0;
     const area = transcript.current;
     if (area && count > priorCount.current && area.dataset.followLatest !== "false") {
       area.scrollTop = area.scrollHeight;
     }
     priorCount.current = count;
-  }, [room?.messages.length, view]);
+  }, [room?.messages.length, view, overlay?.collapsed]);
+
+  useEffect(() => {
+    if (!overlay) roomPage.current?.scrollIntoView({ block: "start" });
+  }, [view, overlay]);
+
+  useEffect(() => {
+    if (view !== "chat" || !replyFromWork.current) return;
+    replyFromWork.current = false;
+    composer.current?.focus();
+  }, [view]);
 
   function selectMention(actor: string) {
     if (prefix?.index === undefined || caret === null) return;
@@ -339,10 +363,17 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
     setCaret(nextCaret);
     setSuggestionsDismissed(true);
     nextMessageId.current = null;
-    requestAnimationFrame(() => {
+    roomWindow.requestAnimationFrame(() => {
       composer.current?.focus();
       composer.current?.setSelectionRange(nextCaret, nextCaret);
     });
+  }
+
+  async function postMessage(text: string, to: RoomRecipient, id: string, replyTo?: number) {
+    const result = await requestRoom<Message>(token, { action: "post", kind: "message", to, text, id, replyTo });
+    setRoom((current) => current && !current.messages.some((message) => message.seq === result.seq)
+      ? { ...current, messages: [...current.messages, result].sort((a, b) => a.seq - b.seq) }
+      : current);
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -356,12 +387,7 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
       } else {
         if (!draft.trim()) return;
         nextMessageId.current ??= crypto.randomUUID();
-        const result = await requestRoom<Message>(token, {
-          action: "post", kind: "message", to: target, text: draft, id: nextMessageId.current, replyTo: replySource?.seq,
-        });
-        setRoom((current) => current && !current.messages.some((message) => message.seq === result.seq)
-          ? { ...current, messages: [...current.messages, result].sort((a, b) => a.seq - b.seq) }
-          : current);
+        await postMessage(draft, target, nextMessageId.current, replySource?.seq);
         setDraft("");
         setReplySource(null);
         nextMessageId.current = null;
@@ -402,20 +428,37 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
     }
   }
 
+  const agentStrip = (
+    <ul aria-label="Agent activity" className={"flex shrink-0 gap-x-4 gap-y-1 text-[12px] " + (overlay
+      ? "overflow-x-auto border-b border-border-subtle bg-surface px-3 py-1.5"
+      : "mt-2 flex-wrap rounded-lg border border-border-subtle bg-surface px-3 py-2.5 sm:gap-x-6")}>
+      {agents.filter(({ parent }) => !parent).map((agent) => {
+        const pr = pullRequestFor(agent.actor)?.pr;
+        return <li key={agent.actor} className={overlay ? "shrink-0" : "flex flex-wrap items-center gap-x-2 gap-y-1"}>
+          <div className="flex items-center gap-1.5">
+            <span className="font-semibold text-primary">{agent.name}</span><AgentActivity agent={agent} />
+          </div>
+          {pr && <AgentPullRequest url={pr} />}
+        </li>;
+      })}
+    </ul>
+  );
+
   return (
-    <main className="mx-auto min-h-dvh w-full max-w-[1140px] px-4 py-5 sm:px-7">
-      <header className="app-page-header flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+    <main ref={roomPage} className={overlay ? "flex h-full min-h-0 flex-col" : "mx-auto min-h-dvh w-full max-w-[1140px] px-4 py-5 sm:px-7"}>
+      {!overlay && <header className="app-page-header flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
         <h1 className="app-page-title">Issue Room</h1>
         {room?.issue && (
           <a href={room.issue.url} target="_blank" rel="noreferrer" className="flex items-center gap-2 break-all text-[13px] text-accent-light hover:underline">
             {room.issue.label} <ExternalLink aria-hidden="true" className="size-3.5 shrink-0" />
           </a>
         )}
-      </header>
+      </header>}
 
-      {loadError && <p role="alert" className="mt-4 text-[13px] text-red-700 dark:text-red-300">{loadError}</p>}
-      {!room && !loadError && <p role="status" className="mt-4 text-[13px] text-muted">Opening room…</p>}
-      {room && !room.issue && (
+      {loadError && <p role="alert" className="mt-4 px-3 text-[13px] text-red-700 dark:text-red-300">{loadError}</p>}
+      {!room && !loadError && <p role="status" className="mt-4 px-3 text-[13px] text-muted">Opening room…</p>}
+      {overlay && room && !issue && <p className="m-3 text-[13px] text-secondary">Link a GitHub issue in the <a href="/issue-room" target="_blank" rel="noreferrer" className={messageLinkStyle}>Issue Room</a> to start chatting.</p>}
+      {!overlay && room && !room.issue && (
         <form onSubmit={submit} className="app-panel mt-5 max-w-[640px] space-y-3 p-4">
           <label htmlFor="room-issue" className="block text-[14px] font-semibold text-primary">GitHub issue or pull request</label>
           <div className="flex flex-wrap items-center gap-2">
@@ -425,32 +468,125 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
           {actionError && <p role="alert" className="text-[13px] text-red-700 dark:text-red-300">{actionError}</p>}
         </form>
       )}
-      {room && issue && (
-        <nav aria-label="Room views" className="mt-4 flex flex-wrap gap-2">
+      {!overlay && room && issue && (
+        <div className="sticky top-0 z-20 mt-3 bg-background pb-2 pt-1">
+          <nav aria-label="Room views" className="flex flex-wrap gap-2">
           {roomViews.map(({ id, label }) => (
             <button type="button" key={id} aria-pressed={id === view}
               className={"min-h-11 rounded-lg border px-3 py-1.5 text-[13px] font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent sm:min-h-9 " +
                 (id === view ? "border-border bg-surface text-primary" : "border-transparent text-muted hover:bg-surface-hover hover:text-primary")}
               onClick={() => setView(id)}>{label}</button>
           ))}
-        </nav>
+          </nav>
+          {agentStrip}
+        </div>
       )}
-      {room && issue && view === "scrum" && (
-        <ScrumProgress activity={room.activity ?? []} messages={room.messages} names={names}
-          renderMessage={(text) => <MessageText text={text} issueUrl={issue.url} agents={agents} />} />
+      {!overlay && room && issue && view === "work" && (
+        <IssueRoomWork
+          queue={queue} decisions={decisions} names={names} titles={room.issueTitles ?? {}}
+          token={token} issueUrl={issue.url}
+          onQueueIssue={async (url) => {
+            setRoom(await requestRoom<Room>(token, { action: "queue_add", url }));
+          }}
+          renderQuestion={(text) => <MessageText text={text} issueUrl={issue.url} agents={agents} />}
+          onSendReply={async (seq, text, id) => {
+            const source = messagesBySequence.get(seq);
+            if (!source) throw new Error("That question is no longer available.");
+            await postMessage(text, source.from, id, seq);
+          }}
+          onSuggestReply={async (seq) => {
+            const { text } = await requestRoom<{ text: string }>(token, { action: "suggest_reply", seq });
+            return text;
+          }}
+          onReply={(seq) => {
+            const source = messagesBySequence.get(seq);
+            if (!source) return;
+            setReplySource(source);
+            nextMessageId.current = null;
+            replyFromWork.current = true;
+            setView("chat");
+          }}
+          queueControls={(
+            <WorkQueue items={room.queue ?? []} names={names} onAdd={async (url) => {
+              setRoom(await requestRoom<Room>(token, { action: "queue_add", url }));
+            }} onRelease={async (url) => {
+              setRoom(await requestRoom<Room>(token, { action: "queue_release", url }));
+            }} />
+          )}
+          agentSettings={(
+            <div aria-label="Participants">
+              <ul className="mt-1 divide-y divide-border-subtle">
+                {agents.map((agent) => {
+                  const { actor, name, parent, task } = agent;
+                  const active = latestWork.find((item) => item.owner === actor && (item.state === "working" || item.state === "waiting"));
+                  const pr = pullRequestFor(actor);
+                  return (
+                  <li key={actor} className="py-3">
+                    <p className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[13px] font-medium text-primary">
+                      <span className="min-w-0 break-words">{name}</span>
+                      {actor !== "you" && <AgentActivity agent={agent} />}
+                    </p>
+                    {actor !== "you" && (
+                      <div>
+                        <p className="mt-1 break-all text-[12px] text-muted">@{actor}</p>
+                        {active && <p className="mt-1 break-words text-[12px] text-muted">Ticket <a href={active.url} target="_blank" rel="noreferrer" className={messageLinkStyle}>{active.label}</a></p>}
+                        {pr?.pr && <p className="mt-1 break-words text-[12px] text-muted">
+                          <AgentPullRequest url={pr.pr} />
+                          {pr.reviewer === actor ? " · Assigned review" : pr.state === "review" ? " · In review" : ""}
+                        </p>}
+                        {parent && <p className="mt-1 break-words text-[12px] text-muted">Delegated by {names[parent] ?? "@" + parent}</p>}
+                        {task && <p className="mt-1 break-words text-[12px] leading-4 text-secondary">{task}</p>}
+                        {!parent && roomInvites[actor] && (
+                          <button type="button" aria-label={"Copy invite for " + name} className="mt-1 inline-flex items-center gap-1.5 rounded-md py-1 text-[12px] text-accent-light hover:underline focus-visible:ring-2 focus-visible:ring-accent" onClick={() => void copyInvite(actor)}>
+                            <Copy aria-hidden="true" className="size-3.5" /> {copied === actor ? "Copied" : "Copy invite"}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                  );
+                })}
+              </ul>
+              <details className="mt-1 border-t border-border-subtle pt-2 text-[12px] text-muted">
+                <summary className="cursor-pointer py-1 font-medium text-primary">Add a chat</summary>
+                <form onSubmit={addChat} className="mt-2 space-y-2">
+                  <label className="block">
+                    Chat name
+                    <input className="app-input mt-1 w-full" value={chatName} placeholder="Codex mobile" maxLength={32} onChange={(event) => setChatName(event.target.value)} required />
+                  </label>
+                  <label className="block">
+                    Agent
+                    <select className="app-input mt-1 w-full" value={provider} onChange={(event) => setProvider(event.target.value as "codex" | "claude")}>
+                      <option value="codex">Codex</option>
+                      <option value="claude">Claude</option>
+                    </select>
+                  </label>
+                  <button className="app-button-secondary w-full" disabled={addingChat || !chatName.trim()}>Add chat</button>
+                </form>
+              </details>
+              {chatError && <p role="alert" className="mt-2 break-words text-[12px] text-red-700 dark:text-red-300">{chatError}</p>}
+              {inviteText && <textarea aria-label="Chat invite" readOnly rows={4} className="app-input mt-2 h-auto w-full resize-y py-1.5 text-[12px]" value={inviteText} />}
+              <p className="mt-2 text-[12px] leading-4 text-muted">Paste the invite into the chat you want to connect. It includes the room rules.</p>
+            </div>
+          )}
+          scrum={<ScrumProgress activity={room.activity ?? []} messages={room.messages} names={names}
+            renderMessage={(text) => <MessageText text={text} issueUrl={issue.url} agents={agents} />} />}
+        />
       )}
-      {room && issue && view === "pulls" && <PullRequestProgress token={token} />}
+      {room && issue && view === "pulls" && <PullRequestProgress token={token} agentNames={new Map(queue.flatMap(({ pr, owner }) =>
+        pr && owner ? [[pr, names[owner] ?? owner] as const] : []))} />}
       {room && issue && (
-        <div className={view === "chat" ? "mt-4 grid gap-4 md:grid-cols-[minmax(0,1fr)_248px]" : "hidden"}>
-          <section className="app-panel min-w-0 self-start overflow-hidden" aria-label="Issue conversation">
-            <div ref={transcript} role="log" aria-label="Conversation" className="min-h-[112px] max-h-[55dvh] overflow-y-auto px-4 py-3 [scrollbar-color:var(--color-border)_transparent] [scrollbar-width:thin] sm:min-h-[160px] sm:px-5 md:max-h-[min(55dvh,calc(100dvh-330px))]" onScroll={(event) => {
+        <div className={overlay ? "flex min-h-0 flex-1 flex-col" : view === "chat" ? "mt-4 min-w-0" : "hidden"}>
+          {overlay && agentStrip}
+          <section className={overlay ? "flex min-h-0 flex-1 flex-col bg-surface" : "app-panel min-w-0 self-start overflow-hidden [font-family:system-ui,sans-serif]"} aria-label="Issue conversation">
+            <div ref={transcript} role="log" aria-label="Conversation" className={"overflow-y-auto [scrollbar-color:var(--color-border)_transparent] [scrollbar-width:thin] " + (overlay ? "min-h-0 flex-1 px-3 py-2" : "min-h-[112px] max-h-[44dvh] px-4 py-3 sm:min-h-[160px] sm:px-5 md:max-h-[min(55dvh,calc(100dvh-390px))]")} onScroll={(event) => {
               const area = event.currentTarget;
               area.dataset.followLatest = String(area.scrollHeight - area.scrollTop - area.clientHeight < 100);
             }}>
               {room.messages.length === 0 ? (
                 <div className="py-2">
                   <h2 className="text-[14px] font-semibold text-primary">Start with a handoff</h2>
-                  <p className="mt-1 max-w-[55ch] text-[13px] leading-5 text-muted">Invite Codex and Claude from their working chats. Then post a message to the room or address one agent directly.</p>
+                  <p className="mt-1 max-w-[55ch] text-[13px] leading-5 text-muted">{overlay ? "Type a message or use @ to pick an agent." : "Invite Codex and Claude from their working chats. Then post a message to the room or address one agent directly."}</p>
                 </div>
               ) : (
                 <ol className="divide-y divide-border-subtle">
@@ -466,8 +602,8 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
                         <time className="ml-auto text-muted" dateTime={message.timestamp}>{timeLabel(message.timestamp)}</time>
                       </div>
                       {source && (
-                        <button type="button" className="mt-1.5 block max-w-full rounded-lg bg-bg-secondary px-2.5 py-1.5 hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-accent" onClick={() => {
-                          const original = document.getElementById("room-message-" + source.seq);
+                        <button type="button" className="mt-1.5 block max-w-full rounded-lg bg-bg-secondary px-2.5 py-1.5 hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-accent" onClick={(event) => {
+                          const original = event.currentTarget.ownerDocument.getElementById("room-message-" + source.seq);
                           original?.focus({ preventScroll: true });
                           original?.scrollIntoView({ block: "nearest" });
                         }}>
@@ -497,7 +633,7 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
                 </ol>
               )}
             </div>
-            <form onSubmit={submit} className="space-y-3 border-t border-border-subtle bg-bg-secondary p-4">
+            <form onSubmit={submit} className={"shrink-0 border-t border-border-subtle bg-bg-secondary " + (overlay ? "space-y-2 p-2.5" : "space-y-3 p-4")}>
               <label htmlFor="room-message" className="sr-only">Message</label>
               {replySource && (
                 <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface pl-2.5">
@@ -511,14 +647,14 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
                   </button>
                 </div>
               )}
-              <div onBlur={(event) => {
+              <div className={overlay ? "relative" : undefined} onBlur={(event) => {
                 if (!event.currentTarget.contains(event.relatedTarget)) setCaret(null);
               }}>
                 <textarea
                   ref={composer}
                   id="room-message"
-                  className="app-input min-h-20 w-full resize-y py-2.5 leading-5"
-                  rows={3}
+                  className={"app-input w-full leading-5 " + (overlay ? "min-h-11 resize-none py-1.5" : "min-h-20 resize-y py-2.5")}
+                  rows={overlay ? 2 : 3}
                   value={draft}
                   placeholder="Write a message or @mention a chat"
                   maxLength={4000}
@@ -561,7 +697,7 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
                   }}
                 />
                 {suggestions.length > 0 && (
-                  <ul ref={optionList} id="room-mentions" role="listbox" aria-label="Chat suggestions" className="mt-1 max-h-36 overflow-y-auto rounded-lg border border-border-subtle bg-surface p-1">
+                  <ul ref={optionList} id="room-mentions" role="listbox" aria-label="Chat suggestions" className={"max-h-36 overflow-y-auto rounded-lg border border-border-subtle bg-surface p-1 " + (overlay ? "absolute inset-x-0 bottom-full z-10 mb-1 shadow-lg" : "mt-1")}>
                     {suggestions.map(({ actor, name }, index) => (
                       <li
                         key={actor}
@@ -612,60 +748,6 @@ export function IssueRoom({ token, invites = {} }: { token: string; invites?: Re
             </form>
           </section>
 
-          <div className="grid min-w-0 gap-4 self-start">
-            <WorkQueue items={room.queue ?? []} names={names} onAdd={async (url) => {
-              setRoom(await requestRoom<Room>(token, { action: "queue_add", url }));
-            }} onRelease={async (url) => {
-              setRoom(await requestRoom<Room>(token, { action: "queue_release", url }));
-            }} />
-            <aside className="app-panel min-w-0 p-4" aria-label="Participants">
-              <h2 className="text-[14px] font-semibold text-primary">Participants</h2>
-              <ul className="mt-1 divide-y divide-border-subtle">
-                {roster.map(({ actor, name, provider: agentProvider, state, parent, task, connection }) => (
-                  <li key={actor} className="py-3">
-                    <p className="flex items-center gap-2 text-[13px] font-medium text-primary">
-                      <span aria-hidden="true" className={"size-2 rounded-full " + statusColor[state]} />
-                      <span className="min-w-0 break-words">{name}</span>
-                    </p>
-                    {actor !== "you" && (
-                      <div className="ml-4">
-                        <p className="mt-1 break-all text-[12px] text-muted">@{actor}</p>
-                        <p className="mt-1 text-[12px] text-muted">{statusNames[state]}{agentProvider && actor !== agentProvider ? " · " + defaultNames[agentProvider] : ""}</p>
-                        {connection && <p className="mt-1 text-[12px] text-muted">{connectionStatus[connection]}</p>}
-                        {parent && <p className="mt-1 break-words text-[12px] text-muted">Delegated by {names[parent] ?? "@" + parent}</p>}
-                        {task && <p className="mt-1 break-words text-[12px] leading-4 text-secondary">{task}</p>}
-                        {!parent && roomInvites[actor] && (
-                          <button type="button" aria-label={"Copy invite for " + name} className="mt-1 inline-flex items-center gap-1.5 rounded-md py-1 text-[12px] text-accent-light hover:underline focus-visible:ring-2 focus-visible:ring-accent" onClick={() => void copyInvite(actor)}>
-                            <Copy aria-hidden="true" className="size-3.5" /> {copied === actor ? "Copied" : "Copy invite"}
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-              <details className="mt-1 border-t border-border-subtle pt-2 text-[12px] text-muted">
-                <summary className="cursor-pointer py-1 font-medium text-primary">Add a chat</summary>
-                <form onSubmit={addChat} className="mt-2 space-y-2">
-                  <label className="block">
-                    Chat name
-                    <input className="app-input mt-1 w-full" value={chatName} placeholder="Codex mobile" maxLength={32} onChange={(event) => setChatName(event.target.value)} required />
-                  </label>
-                  <label className="block">
-                    Agent
-                    <select className="app-input mt-1 w-full" value={provider} onChange={(event) => setProvider(event.target.value as "codex" | "claude")}>
-                      <option value="codex">Codex</option>
-                      <option value="claude">Claude</option>
-                    </select>
-                  </label>
-                  <button className="app-button-secondary w-full" disabled={addingChat || !chatName.trim()}>Add chat</button>
-                </form>
-              </details>
-              {chatError && <p role="alert" className="mt-2 break-words text-[12px] text-red-700 dark:text-red-300">{chatError}</p>}
-              {inviteText && <textarea aria-label="Chat invite" readOnly rows={4} className="app-input mt-2 h-auto w-full resize-y py-1.5 text-[12px]" value={inviteText} />}
-              <p className="mt-2 text-[12px] leading-4 text-muted">Paste the invite into the chat you want to connect. It includes the room rules.</p>
-            </aside>
-          </div>
         </div>
       )}
     </main>

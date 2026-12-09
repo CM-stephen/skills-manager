@@ -92,9 +92,9 @@ export function ScrumProgress({ activity, messages, names, renderMessage }: {
   }
 
   return (
-    <section className="app-panel mt-4 min-w-0" aria-labelledby="room-scrum-title">
+    <section className="min-w-0" aria-labelledby="room-scrum-title">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-4 py-3 sm:px-5">
-        <h2 id="room-scrum-title" className="text-[17px] font-semibold text-primary">Daily Scrum</h2>
+        <h2 id="room-scrum-title" className="text-[14px] font-semibold text-primary">Daily activity</h2>
         <label className="flex min-h-11 cursor-pointer items-center gap-2 text-[13px] text-secondary sm:min-h-9">
           <input type="checkbox" checked={blockersOnly} onChange={(event) => setBlockersOnly(event.target.checked)}
             className="size-4 accent-emerald-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" />
@@ -160,6 +160,13 @@ type PullRequest = {
   mergedAt: string | null;
   comments: number;
   reviewThreads: number;
+  reviewDecision?: string | null;
+  reviewsRequested?: number;
+  mergeable?: string | null;
+  mergeState?: string | null;
+  checks?: string | null;
+  unresolvedThreads?: boolean;
+  moreThreads?: boolean;
 };
 
 type PullRequests = {
@@ -173,15 +180,15 @@ type PullRequests = {
 };
 
 const pullFilters = [
+  { id: "attention", label: "Needs follow-up" },
   { id: "open", label: "Open" },
-  { id: "comments", label: "With comments" },
   { id: "merged", label: "Merged" },
 ] as const;
 type PullFilter = typeof pullFilters[number]["id"];
 
 const prStateText: Record<PullFilter, string> = {
   open: "No open pull requests.",
-  comments: "No open pull requests have comments or review threads.",
+  attention: "No open pull requests have reported follow-up.",
   merged: "No pull requests merged in this period.",
 };
 
@@ -195,7 +202,28 @@ function isPullRequest(value: unknown): value is PullRequest {
     && "updatedAt" in value && typeof value.updatedAt === "string" && Number.isFinite(Date.parse(value.updatedAt))
     && "mergedAt" in value && (value.mergedAt === null || (typeof value.mergedAt === "string" && Number.isFinite(Date.parse(value.mergedAt))))
     && "comments" in value && typeof value.comments === "number"
-    && "reviewThreads" in value && typeof value.reviewThreads === "number";
+    && "reviewThreads" in value && typeof value.reviewThreads === "number"
+    && (!("unresolvedThreads" in value) || typeof value.unresolvedThreads === "boolean")
+    && (!("moreThreads" in value) || typeof value.moreThreads === "boolean")
+    && (!("reviewsRequested" in value) || typeof value.reviewsRequested === "number")
+    && (!("reviewDecision" in value) || value.reviewDecision === null || typeof value.reviewDecision === "string")
+    && (!("mergeable" in value) || value.mergeable === null || typeof value.mergeable === "string")
+    && (!("mergeState" in value) || value.mergeState === null || typeof value.mergeState === "string")
+    && (!("checks" in value) || value.checks === null || typeof value.checks === "string");
+}
+
+function followUp(pr: PullRequest): string[] {
+  return [
+    (pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY") && "Merge conflict",
+    (pr.checks === "FAILURE" || pr.checks === "ERROR") && "Checks failed",
+    pr.reviewDecision === "CHANGES_REQUESTED" && "Changes requested",
+    pr.unresolvedThreads && "Unresolved threads",
+    pr.moreThreads && !pr.unresolvedThreads && "More review threads",
+    pr.reviewDecision === "REVIEW_REQUIRED" && "Required review pending",
+    pr.mergeState === "BEHIND" && "Update branch",
+    !pr.isDraft && pr.reviewDecision == null && !!pr.reviewsRequested && "Review requested",
+    pr.mergeState === "BLOCKED" && !pr.reviewDecision && !pr.reviewsRequested && "Merge blocked",
+  ].filter((status): status is string => typeof status === "string");
 }
 
 function isPullRequestBoard(value: unknown): value is PullRequests {
@@ -215,8 +243,8 @@ type PullLoad =
   | { state: "error"; error: string; data?: PullRequests };
 type PullScope = "open" | "merged";
 
-export function PullRequestProgress({ token }: { token: string }) {
-  const [filter, setFilter] = useState<PullFilter>("open");
+export function PullRequestProgress({ token, agentNames }: { token: string; agentNames: Map<string, string> }) {
+  const [filter, setFilter] = useState<PullFilter>("attention");
   const [limit, setLimit] = useState(30);
   const [refresh, setRefresh] = useState({ open: 0, merged: 0 });
   const settledRefresh = useRef({ open: 0, merged: 0 });
@@ -259,8 +287,8 @@ export function PullRequestProgress({ token }: { token: string }) {
   const pullRequests = board.data;
   const open = boards.open.data?.open ?? [];
   const merged = boards.merged.data?.merged ?? [];
-  const withComments = open.filter(({ comments, reviewThreads }) => comments > 0 || reviewThreads > 0);
-  const lists: Record<PullFilter, PullRequest[]> = { open, comments: withComments, merged };
+  const attention = open.filter((pr) => followUp(pr).length);
+  const lists: Record<PullFilter, PullRequest[]> = { attention, open, merged };
   const active = lists[filter];
 
   return (
@@ -311,10 +339,12 @@ export function PullRequestProgress({ token }: { token: string }) {
                     <span className="whitespace-nowrap">#{pr.number}</span> {pr.title}<ExternalLink aria-hidden="true" className="ml-1.5 inline size-3.5 align-text-bottom" />
                   </a>
                   <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 break-words text-[12px] text-muted">
-                    <span>{pr.author ?? "Unknown author"}</span>
+                    {agentNames.get(pr.url) && <span>{agentNames.get(pr.url)} · Room lead</span>}
                     {pr.isDraft && <span>Draft</span>}
-                    {!!pr.comments && <span>{pr.comments} {pr.comments === 1 ? "comment" : "comments"}</span>}
-                    {!!pr.reviewThreads && <span>{pr.reviewThreads} review {pr.reviewThreads === 1 ? "thread" : "threads"}</span>}
+                    {followUp(pr).map((status) => <span key={status} className="font-medium text-amber-800 dark:text-amber-300">{status}</span>)}
+                    {pr.checks === "SUCCESS" && <span>Checks passed</span>}
+                    {pr.checks && ["PENDING", "EXPECTED"].includes(pr.checks) && <span>Checks pending</span>}
+                    {pr.reviewDecision === "APPROVED" && <span>GitHub approved</span>}
                   </div>
                 </div>
                 <time className="shrink-0 whitespace-nowrap text-[12px] text-muted" dateTime={pr.mergedAt ?? pr.updatedAt}>

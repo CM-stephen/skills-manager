@@ -70,13 +70,16 @@ test("one issue per room and retries cannot duplicate or replace a message", () 
   assert.equal(room.snapshot().messages.length, 1);
 });
 
-test("a wake notice only sees unread direct messages from the owner", async () => {
+test("an owner broadcast wakes both agents without waking peers for routine agent updates", async () => {
   const room = createIssueRoom();
   room.setIssue(issue);
   room.update("you", post("broadcast", "all", "Update for everyone."));
   room.update("codex", post("peer", "claude", "Please review this."));
   room.update("you", post("other", "codex", "An update for Codex."));
 
+  assert.deepEqual((await room.inbox("codex", 0, 0, "wake")).addressed.map((message) => message.id), ["broadcast", "other"]);
+  assert.deepEqual((await room.inbox("claude", 0, 0, "wake")).addressed.map((message) => message.id), ["broadcast"]);
+  room.acknowledge("claude", 1);
   const waiting = room.inbox("claude", 0, 1000, "wake");
   room.update("you", post("direct", "claude", "Can you check the test?"));
   const notice = await waiting;
@@ -85,6 +88,19 @@ test("a wake notice only sees unread direct messages from the owner", async () =
   assert.throws(() => room.acknowledge("codex", notice.addressed[0].seq), /cannot acknowledge/);
   assert.deepEqual(room.acknowledge("claude", notice.addressed[0].seq), { seq: 4, fetched: true });
   assert.deepEqual((await room.inbox("claude", 0, 0, "wake")).addressed, []);
+});
+
+test("the Codex receiver returns a threaded answer once and preserves a manual reply", () => {
+  const room = createIssueRoom();
+  room.setIssue(issue);
+  const first = room.update("you", post("status-for-both", "all", "Where are we at?"));
+  assert.throws(() => room.mirrorReply("claude", first.seq, "Status."), /receiving Codex chat/);
+  const answer = room.mirrorReply("codex", first.seq, "Checking CI.");
+  assert.deepEqual([answer.from, answer.to, answer.replyTo, answer.text], ["codex", "you", first.seq, "Checking CI."]);
+  assert.equal(room.mirrorReply("codex", first.seq, "Checking CI.").seq, answer.seq);
+  const second = room.update("you", post("follow-up", "codex", "Any blocker?"));
+  const manual = room.update("codex", { action: "post", id: "manual-answer", kind: "message", replyTo: second.seq, text: "Runtime outage." });
+  assert.equal(room.mirrorReply("codex", second.seq, "Blocked.").seq, manual.seq);
 });
 
 test("status and public issue update change together, even on a retry", () => {
@@ -178,4 +194,75 @@ test("scrum activity preserves the issue status changes and skips identical retr
   assert.equal(state.activity[3].pr, pr);
   assert.ok(state.activity.every((event) => Number.isFinite(Date.parse(event.timestamp))));
   assert.equal(state.queue[0].state, "review");
+});
+
+test("a handoff wakes one reviewer and ignores duplicate handoffs and stale verdicts", async () => {
+  const room = createIssueRoom();
+  const pr = "https://github.com/example/project/pull/14";
+  room.setIssue(issue);
+  room.addIssue(issue);
+  room.claimIssue("codex", issue);
+  const queueCursor = room.snapshot().cursor;
+  const first = { url: issue, pr, commit: "a".repeat(40), detail: "npm test passed." };
+  room.handoffWork("codex", first, "claude");
+  room.handoffWork("codex", first, "claude");
+  const inbox = await room.inbox("claude", queueCursor, 0, "review-wake");
+  assert.deepEqual(inbox.addressed.map(({ to, kind, text }) => [to, kind, text.includes(first.commit)]), [["claude", "review", true]]);
+  assert.throws(() => room.recordVerdict("codex", { ...first, verdict: "approved" }), /assigned reviewer/);
+  const revision = { ...first, commit: "b".repeat(40) };
+  room.handoffWork("codex", revision, "claude");
+  assert.throws(() => room.recordVerdict("claude", { ...first, verdict: "approved" }), /current commit/);
+  room.recordVerdict("claude", { ...revision, verdict: "changes", detail: "Fix the failing case." });
+  const restored = createIssueRoom(JSON.parse(JSON.stringify(room.snapshot())));
+  assert.match(restored.snapshot().queue[0].detail, /Changes requested/);
+  assert.match((await restored.inbox("codex", queueCursor, 0, "review-wake")).addressed[0].text, /Fix the failing case/);
+  const final = { ...first, commit: "c".repeat(40) };
+  restored.handoffWork("codex", final, "claude");
+  restored.recordVerdict("claude", { ...final, verdict: "approved", detail: "No findings." });
+  assert.equal(restored.snapshot().queue[0].state, "review");
+  assert.match(restored.snapshot().queue[0].detail, /Approved in room.*checks and merge/);
+});
+
+test("a lead can release stopped work to another agent without allowing duplicate claims", async () => {
+  const room = createIssueRoom();
+  room.setIssue(issue);
+  room.addIssue(issue);
+  room.claimIssue("codex", issue);
+  assert.throws(() => room.yieldWork("claude", { url: issue, detail: "Runtime unavailable." }, "codex"), /assigned lead/);
+  const queueCursor = room.snapshot().cursor;
+  room.yieldWork("codex", { url: issue, detail: "Runtime unavailable. No code changes." }, "claude");
+  assert.equal(room.snapshot().queue[0].state, "queued");
+  assert.match((await room.inbox("claude", queueCursor, 0, "review-wake")).addressed[0].text, /No code changes/);
+  room.claimIssue("claude", issue);
+  assert.throws(() => room.updateWork("codex", { url: issue, state: "working" }), /assigned lead/);
+});
+
+test("queueing wakes both lead chats and lets each reply to one queue notice", async () => {
+  const room = createIssueRoom();
+  const other = "https://github.com/example/project/issues/13";
+  room.setIssue(issue);
+  room.addIssue(issue);
+  room.claimIssue("codex", issue);
+  const worker = room.addWorker("codex", "qa", "Verify the change.", issue);
+  const cursor = room.snapshot().cursor;
+  const codexWake = room.inbox("codex", cursor, 500, "review-wake");
+  const claudeWake = room.inbox("claude", cursor, 500, "review-wake");
+
+  room.addIssue(other);
+  room.addIssue(other + "?ref=retry");
+  const [{ addressed: codexInbox }, { addressed: claudeInbox }] = await Promise.all([codexWake, claudeWake]);
+  assert.equal(codexInbox.length, 1);
+  const [notice] = codexInbox;
+  assert.match(notice.text, /https:\/\/github\.com\/example\/project\/issues\/13/);
+  assert.deepEqual(claudeInbox, [notice]);
+  assert.deepEqual((await room.inbox(worker.actor, cursor, 0, "review-wake")).addressed, []);
+  assert.equal(room.snapshot().queue.find(({ url }) => url === other).state, "queued");
+
+  for (const actor of ["codex", "claude"]) {
+    room.acknowledge(actor, notice.seq);
+    room.update(actor, { ...post("reply-" + actor, "you", "Saw the queued issue."), replyTo: notice.seq });
+    assert.deepEqual((await room.inbox(actor, cursor, 0, "review-wake")).addressed, []);
+  }
+  assert.deepEqual(notice.fetchedBy, ["codex", "claude"]);
+  assert.deepEqual(room.snapshot(cursor).messages.filter(({ replyTo }) => replyTo === notice.seq).map(({ from }) => from), ["codex", "claude"]);
 });
