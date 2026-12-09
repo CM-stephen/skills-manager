@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { mentionedRoomRecipient, unknownRoomMention } from "../../src/lib/issueRoomRouting.ts";
 
 const states = ["working", "waiting", "review", "done"];
-const MAX_MESSAGES = 500;
+const MAX_MESSAGES = 5000;
 const MAX_AGENTS = 12;
 const workerRoles = new Set(["qa", "research", "review"]);
 const initialRoster = [
@@ -21,6 +21,7 @@ export function createIssueRoom(saved) {
     { actor, name: name ?? (actor === "you" ? "You" : actor === "codex" ? "Codex" : "Claude"), provider: provider ?? (actor === "you" ? null : actor), state, parent, task, issue },
   ]));
   const queue = saved?.queue ?? [];
+  const removedIssues = new Set(saved?.removedIssues ?? []);
   const activity = saved?.activity ?? [];
 
   function recordActivity(actor, item, state = item.state, detail = item.detail) {
@@ -71,7 +72,20 @@ export function createIssueRoom(saved) {
     return participant;
   }
 
-  function addIssue(input) {
+  function removeUnusedParticipant(actor) {
+    const participant = roster.get(actor);
+    if (!participant?.provider || participant.parent || ["codex", "claude"].includes(actor)
+      || queue.some((item) => item.owner === actor || item.reviewer === actor)
+      || activity.some((entry) => entry.actor === actor)
+      || [...roster.values()].some((entry) => entry.parent === actor)
+      || messages.some((message) => message.from === actor || [message.to].flat().includes(actor))) {
+      throw new Error("Only an extra chat with no room history or work can be removed.");
+    }
+    roster.delete(actor);
+    events.emit("change");
+  }
+
+  function addIssue(input, { announce = true } = {}) {
     const item = parseItem(input);
     if (item.kind !== "issues" || !issue || item.repo.toLowerCase() !== parseItem(issue.url).repo.toLowerCase()) {
       throw new Error("Add an issue from this room’s GitHub repository.");
@@ -81,10 +95,11 @@ export function createIssueRoom(saved) {
     if (queue.length >= 100) throw new Error("This room already has 100 issues.");
     if (messages.length >= MAX_MESSAGES) throw new Error("This pilot room has reached its message limit.");
     const entry = { url: item.url, label: item.label, owner: null, state: "queued" };
+    removedIssues.delete(item.url.toLowerCase());
     queue.push(entry);
-    recordActivity("you", entry);
-    update("you", {
-      action: "post", kind: "message", id: randomUUID(), to: "all",
+    if (announce) recordActivity("you", entry);
+    if (announce) update("you", {
+      action: "post", kind: "message", id: randomUUID(), to: "all", issueUrl: entry.url,
       text: "Queued " + entry.url + "\nCheck the queue before acting. If you are free and the issue is still unclaimed, claim this issue by URL. "
         + "Reply to this message in Issue Room with whether you claimed it or why you are leaving it queued. Continue any work you already own.",
     }, true);
@@ -96,29 +111,36 @@ export function createIssueRoom(saved) {
     return queue.find((entry) => entry.url.toLowerCase() === item.url.toLowerCase());
   }
 
-  function claimIssue(actor, value) {
+  function claimIssue(actor, value, prePrAudit = false, dedicated = false) {
     const participant = roster.get(actor);
     if (!participant?.provider || participant.parent) throw new Error("Only a lead chat can claim an issue.");
     const active = queue.find((item) => item.owner === actor && ["working", "waiting"].includes(item.state));
-    if (active && (value === undefined || queuedIssue(value) === active)) return active;
-    if (active) throw new Error("Post a review handoff or finish your current issue before claiming another.");
     const item = value === undefined ? queue.find((entry) => entry.state === "queued") : queuedIssue(value);
+    if (active && value === undefined) return active;
+    if (item?.owner === actor && ["working", "waiting"].includes(item.state)) return item;
+    if (active && !dedicated) throw new Error("Post a review handoff or finish your current issue before claiming another.");
     if (!item) throw new Error("There is no matching issue in the approved queue.");
     if (item.state !== "queued") throw new Error("That issue is already claimed.");
     item.owner = actor;
     item.state = "working";
+    if (!item.pr && prePrAudit) item.prePrAudit = true;
+    if (dedicated) item.dedicated = true;
+    delete item.pickupRequestedBy;
     roster.set(actor, { ...participant, state: "working" });
     recordActivity(actor, item);
     events.emit("change");
     return item;
   }
 
-  function updateWork(actor, { url, state, pr, detail }) {
+  function updateWork(actor, { url, state, pr, detail }, verifiedHead, ownerBlocking = false) {
     const item = queuedIssue(url);
-    if (!item || item.owner !== actor || !states.includes(state) || item.state === "done") {
+    if (!item || (item.owner !== actor && !ownerBlocking) || !states.includes(state) || item.state === "done") {
       throw new Error("Only the assigned lead can update an open issue.");
     }
-    if (["working", "waiting"].includes(state) && queue.some((entry) => entry !== item && entry.owner === actor && ["working", "waiting"].includes(entry.state))) {
+    if (pr && !item.pr && item.prePrAudit && (item.audit?.status !== "passed" || item.audit.commit !== verifiedHead)) {
+      throw new Error("The exact PR head must pass peer audit before linking a PR.");
+    }
+    if (!ownerBlocking && !item.dedicated && ["working", "waiting"].includes(state) && queue.some((entry) => entry !== item && entry.owner === actor && ["working", "waiting"].includes(entry.state))) {
       throw new Error("Finish or hand off your current issue first.");
     }
     let prUrl = item.pr;
@@ -135,11 +157,95 @@ export function createIssueRoom(saved) {
     item.state = state;
     item.pr = prUrl;
     item.detail = detailText;
-    if (!queue.some((entry) => entry !== item && entry.owner === actor && ["working", "waiting"].includes(entry.state))) {
+    if (!ownerBlocking && !queue.some((entry) => entry !== item && entry.owner === actor && ["working", "waiting"].includes(entry.state))) {
       roster.set(actor, { ...roster.get(actor), state });
     }
     recordActivity(actor, item);
     events.emit("change");
+    return item;
+  }
+
+  function requestPickup(actor, { url, lead, id }) {
+    const item = queuedIssue(url);
+    if (actor !== "you" || item?.state !== "queued") throw new Error("Choose a queued ticket to request pickup.");
+    if (item.pickupRequestedBy === lead) return item;
+    update(actor, {
+      action: "post", kind: "message", id, to: lead, issueUrl: item.url,
+      text: "Pick up " + item.url + " when available. Check for existing work and blockers, then claim it in Issue Room before editing. Use the repository skills and checks. Submit the local commit and evidence with ready-audit before pushing or opening a PR.",
+    });
+    item.pickupRequestedBy = lead;
+    return item;
+  }
+
+  function reconcilePullRequest(url, pull) {
+    const item = queuedIssue(url);
+    if (!item?.owner || item.state === "done" || (!item.pr && item.prePrAudit
+      && (item.audit?.status !== "passed" || item.audit.commit !== pull.headRefOid))
+      || (item.pr && item.pr.toLowerCase() !== pull.url.toLowerCase())) return false;
+    const candidate = parseItem(pull.url);
+    if (candidate.kind !== "pull" || candidate.repo.toLowerCase() !== parseItem(url).repo.toLowerCase()) return false;
+    if (pull.state === "MERGED") {
+      updateWork(item.owner, { url, pr: candidate.url, state: "done", detail: "Pull request merged on GitHub." }, pull.headRefOid);
+      return true;
+    }
+    if (item.pr || pull.state !== "OPEN" || pull.isDraft) return false;
+    updateWork(item.owner, { url, pr: candidate.url, state: "review", detail: "Open pull request linked from GitHub. Awaiting review." }, pull.headRefOid);
+    return true;
+  }
+
+  function submitAudit(actor, { url, commit, detail, replaceBlocked = false }) {
+    const item = queuedIssue(url);
+    if (!item || item.owner !== actor || item.pr || (item.state !== "working" && !(replaceBlocked && item.state === "review" && ["blocked", "changes"].includes(item.audit?.status)))) throw new Error("Submit an in-progress ticket you own before opening a PR.");
+    if (!/^[a-f0-9]{40}$/i.test(commit ?? "") || typeof detail !== "string" || !detail.trim()) throw new Error("Include the full commit SHA and self-audit results.");
+    if (item.audit?.status === "fixing" && item.audit.requiresNewCommit !== false && item.audit.commit === commit.toLowerCase()) {
+      throw new Error("Submit a new commit after addressing audit findings.");
+    }
+    item.audit = { commit: commit.toLowerCase(), status: "ready", checks: detail.trim().slice(0, 4000) };
+    item.prePrAudit = true;
+    delete item.reviewer;
+    item.state = "review";
+    item.detail = detail.trim().slice(0, 240);
+    recordActivity(actor, item);
+    return item;
+  }
+
+  function startAudit(url, reviewer, followUp) {
+    const item = queuedIssue(url);
+    if (!item?.audit || !["ready", "blocked"].includes(item.audit.status) || item.owner === reviewer || item.pr) {
+      throw new Error("Choose a different agent to audit a ticket ready for review.");
+    }
+    const message = followUp ?? update("you", { action: "post", id: randomUUID(), kind: "review", to: reviewer,
+      issueUrl: item.url, thread: "review", nativeReview: true,
+      text: "Audit " + item.url + " at local commit " + item.audit.commit + ". Author checks: " + (item.audit.checks ?? item.detail).slice(0, 1800) }, true);
+    item.reviewer = reviewer;
+    item.audit.status = "running";
+    return { item, message };
+  }
+
+  function finishAudit(url, commit, status, reviewer, findings) {
+    const item = queuedIssue(url);
+    if (item?.audit?.commit !== commit || item.audit.status !== "running" || item.reviewer !== reviewer) return;
+    item.audit.status = status;
+    if (findings) item.audit.findings = findings.slice(0, 4000);
+    item.detail = { passed: "Peer audit passed. Ready to open a PR.", changes: "Audit found changes. Assign an agent to fix them.", blocked: "Audit could not finish. See the review thread." }[status];
+    recordActivity(reviewer, item);
+  }
+
+  function assignAuditFix(url, lead, id, nativeReview = false) {
+    const item = queuedIssue(url);
+    if (item?.state !== "review" || !["changes", "blocked"].includes(item.audit?.status) || item.pr) throw new Error("This ticket does not need audit fixes.");
+    if (!nativeReview && queue.some((entry) => entry.owner === lead && ["working", "waiting"].includes(entry.state))) throw new Error("That agent already owns active work.");
+    const draft = item.audit.commit;
+    if (!nativeReview) update("you", { action: "post", id, kind: "message", to: lead, issueUrl: item.url,
+      text: "Fix the audit findings for " + item.url + " starting from local commit " + draft
+        + ". Run the relevant skills and checks, then submit the new commit with ready-audit. Keep the work local until it passes."
+        + (item.audit.findings ? "\n\nAudit findings:\n" + item.audit.findings : "") });
+    item.owner = lead;
+    if (nativeReview) item.dedicated = true;
+    item.state = "working";
+    item.audit = { ...item.audit, status: "fixing", requiresNewCommit: item.audit.status === "changes" };
+    item.detail = "Assigned audit fixes.";
+    recordActivity(lead, item);
     return item;
   }
 
@@ -156,7 +262,15 @@ export function createIssueRoom(saved) {
     return item;
   }
 
-  function handoffWork(actor, { url, pr, commit, detail }, reviewer) {
+  function removeQueuedIssue(url, { hideSuggestion = true } = {}) {
+    const item = queuedIssue(url);
+    if (!item || item.state !== "queued" || item.owner) throw new Error("Return the ticket to the queue before removing it.");
+    queue.splice(queue.indexOf(item), 1);
+    if (hideSuggestion) removedIssues.add(item.url.toLowerCase());
+    events.emit("change");
+  }
+
+  function handoffWork(actor, { url, pr, commit, detail }, reviewer, requestedBy = actor, nativeReview = false) {
     const item = queuedIssue(url);
     if (!item || item.owner !== actor || item.state === "done") throw new Error("Only the assigned lead can hand off an open issue.");
     const candidate = parseItem(pr);
@@ -168,15 +282,23 @@ export function createIssueRoom(saved) {
     const lead = roster.get(reviewer);
     if (!lead?.provider || lead.parent || reviewer === actor) throw new Error("Connect another lead chat to review this pull request.");
     const revision = commit.toLowerCase();
-    const id = "review-" + createHash("sha256").update(JSON.stringify([item.url, candidate.url, revision])).digest("hex").slice(0, 32);
-    if (messages.some((entry) => entry.from === actor && entry.id === id)) return item;
-    update(actor, {
-      action: "post", kind: "review", id, to: reviewer,
+    if (!item.pr && item.prePrAudit) {
+      throw new Error("The exact local commit must pass peer audit before linking a PR. Link it with work after opening it.");
+    }
+    const id = "review-" + createHash("sha256").update(JSON.stringify([item.url, candidate.url, revision, reviewer, nativeReview])).digest("hex").slice(0, 32);
+    const existing = messages.find((entry) => entry.id === id && entry.issueUrl === item.url);
+    if (item.review?.commit === revision && item.review.pr === candidate.url && item.reviewer === reviewer
+      && (!nativeReview || existing)) return item;
+    if (messages.some((entry) => entry.id === id && entry.issueUrl === item.url)) {
+      throw new Error("This reviewer already received a request for that commit.");
+    }
+    update(requestedBy, {
+      action: "post", kind: "review", id, to: reviewer, issueUrl: item.url, thread: "review", nativeReview,
       text: "Review " + item.url + " in " + candidate.url + " at " + revision + ".\n\n" + detail.trim()
         + "\n\nPost an approved or changes verdict with the issue URL and this commit SHA.",
     }, true);
     item.reviewer = reviewer;
-    item.review = { pr: candidate.url, commit: revision };
+    item.review = { pr: candidate.url, commit: revision, ...(nativeReview ? { requestId: id } : {}) };
     return updateWork(actor, { url, pr: candidate.url, state: "review", detail: "Review requested at " + revision.slice(0, 9) + ". " + detail.trim() });
   }
 
@@ -192,7 +314,7 @@ export function createIssueRoom(saved) {
     if (item.review.verdict === verdict && item.review.detail === detail.trim()) return item;
     const summary = verdict === "approved" ? "Approved in room. Waiting for checks and merge." : "Changes requested.";
     update(actor, {
-      action: "post", kind: "result", id: randomUUID(), to: item.owner,
+      action: "post", kind: "result", id: randomUUID(), to: item.owner, issueUrl: item.url, thread: "review",
       text: [summary, item.url, item.pr, item.review.commit, detail.trim()].join("\n"),
     }, true);
     Object.assign(item.review, { verdict, detail: detail.trim() });
@@ -248,6 +370,7 @@ export function createIssueRoom(saved) {
     return {
       issue,
       queue,
+      removedIssues: [...removedIssues],
       activity,
       roster: [...roster.values()],
       messages: messages.filter((message) => message.seq > after && (
@@ -282,6 +405,12 @@ export function createIssueRoom(saved) {
     if (change.replyTo !== undefined && (!reply || (change.kind !== "message" && !workerResult) || change.state !== undefined)) {
       throw new Error("Reply to a message you received in this room.");
     }
+    const ticket = change.issueUrl === undefined ? undefined : queuedIssue(change.issueUrl);
+    if (change.issueUrl !== undefined && !ticket) throw new Error("Choose a ticket in this room.");
+    if (ticket && reply?.issueUrl && reply.issueUrl !== ticket.url) throw new Error("Reply in the original ticket.");
+    const issueUrl = reply?.issueUrl ?? ticket?.url;
+    if (change.thread !== undefined && (change.thread !== "review" || !issueUrl)) throw new Error("Choose a review thread for this ticket.");
+    const thread = reply?.thread ?? (reply?.kind === "review" && reply.issueUrl ? "review" : change.thread);
     const broadcast = actor === "you" && change.kind === "message" && change.to === "all";
     const defaultRoute = broadcast ? rosterNames.filter((entry) => entry.provider && !entry.parent).map((entry) => entry.actor) : "all";
     const prior = messages.find((message) => message.from === actor && message.id === change.id);
@@ -292,14 +421,22 @@ export function createIssueRoom(saved) {
       throw new Error("Choose another participant or the room.");
     }
     const to = targets.length === 1 ? targets[0] : targets;
+    if (change.delivery !== undefined && (change.delivery !== "steer" || actor !== "you" || change.kind !== "message"
+      || targets.length !== 1 || to !== "codex" || roster.get(to)?.provider !== "codex")) {
+      throw new Error("Steering is available only for the connected Codex chat.");
+    }
     if (typeof change.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(change.id)) throw new Error("A message ID is required.");
     const previous = prior;
     if (previous) {
-      if (previous.text !== text || JSON.stringify(previous.to) !== JSON.stringify(to) || previous.kind !== change.kind || previous.state !== change.state || previous.replyTo !== change.replyTo) throw new Error("That message ID already exists.");
+      if (previous.text !== text || JSON.stringify(previous.to) !== JSON.stringify(to) || previous.kind !== change.kind || previous.state !== change.state || previous.replyTo !== change.replyTo || previous.delivery !== change.delivery || previous.issueUrl !== issueUrl || previous.thread !== thread) throw new Error("That message ID already exists.");
       return previous;
     }
     if (messages.length >= MAX_MESSAGES) throw new Error("This pilot room has reached its message limit.");
     const message = { seq: (messages.at(-1)?.seq ?? 0) + 1, id: change.id, from: actor, to, kind: change.kind, state: change.state, replyTo: reply?.seq, text, timestamp: new Date().toISOString() };
+    if (change.delivery) message.delivery = change.delivery;
+    if (issueUrl) message.issueUrl = issueUrl;
+    if (thread) message.thread = thread;
+    if (workflowNotice && change.nativeReview === true) message.nativeReview = true;
     messages.push(message);
     if (change.kind === "review" && targets.length === 1 && roster.get(to)?.provider) {
       for (const item of queue) {
@@ -321,7 +458,7 @@ export function createIssueRoom(saved) {
       const addressed = mode !== "messages"
         ? state.messages.filter((message) => message.from !== actor && message.to !== "all"
           && (message.from === "you" || (mode === "review-wake" && ["review", "result"].includes(message.kind)))
-          && !message.fetchedBy?.includes(actor))
+          && !message.nativeReview && !message.fetchedBy?.includes(actor) && (mode !== "steer" || message.delivery === "steer"))
         : state.messages.filter((message) => message.from !== actor);
       return { ...state, addressed };
     };
@@ -352,23 +489,29 @@ export function createIssueRoom(saved) {
     return changed;
   }
 
-  function acknowledge(actor, seq) {
+  function acknowledge(actor, seq, steered = false) {
     const message = messages.find((entry) => entry.seq === seq && entry.from !== actor && (entry.from === "you" || ["review", "result"].includes(entry.kind))
       && entry.to !== "all" && [entry.to].flat().includes(actor));
     if (!message) throw new Error("This chat cannot acknowledge that message.");
+    if (steered && actor === "codex" && message.delivery === "steer") message.steered = true;
     markFetched(actor, [message]);
     return { seq, fetched: true };
   }
 
-  function mirrorReply(actor, seq, text) {
-    const source = messages.find((entry) => entry.seq === seq && entry.from !== actor && [entry.to].flat().includes(actor));
-    if (!source || roster.get(actor)?.provider !== "codex" || roster.get(actor)?.parent
-      || (source.from !== "you" && !["review", "result"].includes(source.kind))) {
-      throw new Error("Only the receiving Codex chat can return this answer.");
-    }
-    const existing = messages.find((entry) => entry.from === actor && entry.replyTo === seq);
-    return existing ?? update(actor, { action: "post", id: "codex-reply-" + seq, kind: "message", replyTo: seq, text }, true);
+  function resetDelivery(actor, seq) {
+    const message = messages.find((entry) => entry.seq === seq && [entry.to].flat().includes(actor));
+    if (message?.fetchedBy) message.fetchedBy = message.fetchedBy.filter((entry) => entry !== actor);
   }
 
-  return { snapshot, setIssue, addParticipant, addIssue, claimIssue, updateWork, handoffWork, recordVerdict, yieldWork, releaseIssue, addWorker, update, inbox, markFetched, acknowledge, mirrorReply };
+  function mirrorReply(actor, seq, text, managed = false) {
+    const source = messages.find((entry) => entry.seq === seq && entry.from !== actor && [entry.to].flat().includes(actor));
+    if (!source || (!managed && roster.get(actor)?.provider !== "codex") || roster.get(actor)?.parent
+      || (source.from !== "you" && !["review", "result"].includes(source.kind))) {
+      throw new Error(managed ? "Only the receiving chat can return this answer." : "Only the receiving Codex chat can return this answer.");
+    }
+    const existing = messages.find((entry) => entry.from === actor && entry.replyTo === seq);
+    return existing ?? update(actor, { action: "post", id: "receiver-reply-" + seq, kind: "message", replyTo: seq, text }, true);
+  }
+
+  return { snapshot, setIssue, addParticipant, removeUnusedParticipant, addIssue, claimIssue, requestPickup, reconcilePullRequest, submitAudit, startAudit, finishAudit, assignAuditFix, updateWork, handoffWork, recordVerdict, yieldWork, releaseIssue, removeQueuedIssue, addWorker, update, inbox, markFetched, acknowledge, resetDelivery, mirrorReply };
 }

@@ -1,11 +1,15 @@
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { providerUserText } from "./provider-user-text.mjs";
+import { toolActivity } from "./thread-activity.mjs";
 import { createInterface } from "node:readline";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [, , executable, threadId, origin, after] = process.argv;
 const token = process.env.ISSUE_ROOM_CODEX_INVITE;
-if (!executable || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(threadId ?? "")
+const actor = process.env.ISSUE_ROOM_AGENT_ACTOR ?? "codex";
+if (!executable || !/^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|(?:thr|thread)_[a-z0-9_-]{1,120})$/i.test(threadId ?? "")
     || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin ?? "") || !/^[a-f0-9]{48}$/.test(token ?? "")
     || !/^\d+$/.test(after ?? "") || !Number.isSafeInteger(Number(after))) {
   console.error("Set ISSUE_ROOM_CODEX_INVITE and run watch-codex.mjs <Codex executable> <existing chat ID> <local room URL> <cursor>.");
@@ -16,6 +20,7 @@ const headers = { Authorization: "Bearer " + token };
 const cursorPath = process.env.ISSUE_ROOM_CODEX_CURSOR_PATH;
 const childEnv = { ...process.env };
 delete childEnv.ISSUE_ROOM_CODEX_INVITE;
+if (process.env.ISSUE_ROOM_AGENT_ACTOR) childEnv.ISSUE_ROOM_MANAGED_INVITE = token;
 const child = spawn(executable, ["app-server", "--listen", "stdio://"], {
   stdio: ["pipe", "pipe", "ignore"],
   windowsHide: true,
@@ -40,6 +45,7 @@ function stop(error) {
   activeTurn?.reject(error);
 }
 
+if (process.connected) process.once("disconnect", () => stop(new Error("The Issue Room server disconnected.")));
 child.on("error", stop);
 child.on("exit", () => stop(new Error("The Codex app server disconnected.")));
 child.stdin.on("error", stop);
@@ -67,13 +73,15 @@ lines.on("line", (line) => {
   if (frame.method === "item/started" && frame.params.threadId === threadId && activeTurn) {
     const { item } = frame.params;
     if (workItems.has(item.type)) {
-      activeTurn.work.add(item.id);
-      if (!activeTurn.blocked) setActivity("working");
+      activeTurn.work.set(item.id, toolActivity(item.type, item.command, activeTurn.review));
+      if (!activeTurn.blocked) setActivity([...activeTurn.work.values()].at(-1));
     }
   }
   if (frame.method === "item/completed" && frame.params.threadId === threadId && activeTurn) {
     const { item, turnId } = frame.params;
-    if (activeTurn.work.delete(item.id) && !activeTurn.work.size && !activeTurn.blocked) setActivity("thinking");
+    if (activeTurn.work.delete(item.id) && !activeTurn.blocked) {
+      setActivity([...activeTurn.work.values()].at(-1) ?? (activeTurn.review ? "reviewing" : "thinking"));
+    }
     if (item.type === "agentMessage" && item.phase !== "commentary" && typeof item.text === "string") {
       activeTurn.answers.set(turnId, item.text);
     }
@@ -124,7 +132,7 @@ async function acquireChat() {
 }
 
 function reportPresence() {
-  const body = JSON.stringify({ action: "receiver_" + receiverState, activity });
+  const body = JSON.stringify({ action: "receiver_" + receiverState, activity, issueUrl: activeTurn?.issueUrl });
   lastReport = lastReport.then(async () => {
     const response = await fetch(origin + "/api/room", {
       method: "POST",
@@ -157,27 +165,60 @@ function saveCursor(cursor) {
   renameSync(pendingPath, cursorPath);
 }
 
-async function acknowledge(seq) {
+async function acknowledge(seq, steered = false) {
   const res = await fetch(origin + "/api/room", {
     method: "POST",
     headers: { ...headers, "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "ack", seq }),
+    body: JSON.stringify({ action: "ack", seq, steered }),
     signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) console.error("Could not record the acceptance of room message #" + seq + ".");
 }
 
 async function deliver(message) {
-  const turn = { answers: new Map(), work: new Set(), blocked: false };
+  const turn = { answers: new Map(), work: new Map(), blocked: false, issueUrl: message.issueUrl, review: message.thread === "review" || message.kind === "review" };
   activeTurn = turn;
-  setActivity("thinking");
-  const sender = message.from === "you" ? "the room owner" : "@" + message.from;
-  const text = "Room message #" + message.seq + " from " + sender + " in Skills Manager. "
-    + "Your final answer will appear as your reply in the room. Use the room invite for progress, ticket actions and review requests.\n\n" + message.text;
-  const started = await rpc("turn/start", { threadId, input: [{ type: "text", text }] });
+  setActivity(turn.review ? "reviewing" : "thinking");
+  const text = providerUserText(message, actor);
+  const cli = process.env.ISSUE_ROOM_AGENT_ACTOR
+    ? "\nRoom CLI: node \"" + fileURLToPath(new URL("./agent.mjs", import.meta.url)) + "\" " + origin + " --room-env"
+    : "";
+  const started = await rpc("turn/start", { threadId, input: [{ type: "text", text: message.from === "you" ? text : text + cli }],
+    ...(process.env.ISSUE_ROOM_PROVIDER_LIMIT === "read-only" ? { sandboxPolicy: { type: "readOnly" }, approvalPolicy: "never" } : {}) });
   await acknowledge(message.seq).catch(() => console.error("Could not record the acceptance of room message #" + message.seq + "."));
   if (stopped) throw stopped;
-  if (!turn.result) await new Promise((resolve, reject) => { turn.notify = resolve; turn.reject = reject; });
+  const steerController = new AbortController();
+  let replySequence = message.seq;
+  let steerCursor = message.seq;
+  const steer = async () => {
+    while (!steerController.signal.aborted && !turn.result) {
+      try {
+        const response = await fetch(origin + "/api/room?wake=3&steer=1&wait=20000&after=" + steerCursor, {
+          headers, signal: AbortSignal.any([AbortSignal.timeout(25000), steerController.signal, shutdown.signal]),
+        });
+        if (!response.ok) { await response.body?.cancel(); return; }
+        const { pending: updates } = await response.json();
+        for (const update of updates) {
+          if (turn.result || steerController.signal.aborted) return;
+          await rpc("turn/steer", { threadId, expectedTurnId: started.turn.id,
+            input: [{ type: "text", text: providerUserText(update, actor) }] });
+          replySequence = update.seq;
+          steerCursor = update.seq;
+          await acknowledge(update.seq, true);
+        }
+      } catch {
+        // Leave undelivered messages in the inbox for the next turn.
+        return;
+      }
+    }
+  };
+  const steering = process.env.ISSUE_ROOM_AGENT_ACTOR && process.env.ISSUE_ROOM_AGENT_ACTOR !== "codex" ? Promise.resolve() : steer();
+  try {
+    if (!turn.result) await new Promise((resolve, reject) => { turn.notify = resolve; turn.reject = reject; });
+  } finally {
+    steerController.abort();
+    await steering;
+  }
   activeTurn = undefined;
   setActivity(turn.blocked || turn.result.status === "failed" ? "blocked" : "idle");
   console.log("Room message #" + message.seq + " reached the existing Codex chat. Turn " + turn.result.status + ".");
@@ -189,7 +230,7 @@ async function deliver(message) {
       const res = await fetch(origin + "/api/room", {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "receiver_reply", seq: message.seq, text: answer.slice(0, 4000) }),
+        body: JSON.stringify({ action: "receiver_reply", seq: replySequence, text: answer.slice(0, 4000) }),
         signal: AbortSignal.timeout(5000),
       });
       await res.body?.cancel();
@@ -231,12 +272,9 @@ try {
     if (!response.ok) throw new Error("Issue Room returned HTTP " + response.status + ".");
     const { pending: messages, cursor: next } = await response.json();
     if (!Array.isArray(messages) || !Number.isSafeInteger(next) || next < cursor) throw new Error("Invalid Issue Room notification.");
-    for (const message of messages) {
-      await deliver(message);
-      saveCursor(message.seq);
-    }
-    if (cursor !== next) saveCursor(next);
-    cursor = next;
+    if (messages[0]) await deliver(messages[0]);
+    cursor = messages[0]?.seq ?? next;
+    saveCursor(cursor);
   }
 } catch (error) {
   console.error(stopped?.message ?? error.message);

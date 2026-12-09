@@ -56,6 +56,7 @@ if (await reachable()) {
       ISSUE_ROOM_PORT: String(port),
       ISSUE_ROOM_STATE_PATH: statePath,
       ISSUE_ROOM_CODEX_EXECUTABLE: executable,
+      ISSUE_ROOM_LEGACY_CODEX_SESSION: config.threadId,
       ISSUE_ROOM_WORKSPACE: config.workspace,
     };
     relay = spawn(process.execPath, ["scripts/issue-room/serve.mjs"], { env, windowsHide: true, stdio: ["ignore", "pipe", "inherit"] });

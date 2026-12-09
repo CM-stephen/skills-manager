@@ -6,6 +6,21 @@ import { mentionedRoomRecipient } from "../../src/lib/issueRoomRouting.ts";
 const issue = "https://github.com/example/project/issues/12";
 const post = (id, to, text, kind = "message") => ({ action: "post", id, to, text, kind });
 
+test("owner-assigned ticket chats can run concurrently without a queue announcement", () => {
+  const room = createIssueRoom();
+  room.setIssue(issue);
+  const first = "https://github.com/example/project/issues/13";
+  const second = "https://github.com/example/project/issues/14";
+  room.addIssue(first, { announce: false });
+  room.claimIssue("codex", first, true, true);
+  room.addIssue(second, { announce: false });
+  room.claimIssue("codex", second, true, true);
+  room.updateWork("codex", { url: first, state: "waiting", detail: "Waiting for an API contract." });
+  assert.deepEqual(room.snapshot().queue.map(({ owner, state }) => [owner, state]), [["codex", "waiting"], ["codex", "working"]]);
+  assert.equal(room.snapshot().messages.length, 0);
+  assert.ok(room.snapshot().activity.every(({ state }) => state !== "queued"));
+});
+
 test("routes natural addresses and explicit review mentions", () => {
   assert.equal(mentionedRoomRecipient("Claude great. Can you confirm?"), "claude");
   assert.equal(mentionedRoomRecipient("Codex, please review this PR."), "codex");
@@ -265,4 +280,93 @@ test("queueing wakes both lead chats and lets each reply to one queue notice", a
   }
   assert.deepEqual(notice.fetchedBy, ["codex", "claude"]);
   assert.deepEqual(room.snapshot(cursor).messages.filter(({ replyTo }) => replyTo === notice.seq).map(({ from }) => from), ["codex", "claude"]);
+});
+
+test("steering reaches only Codex, skips ordinary queued messages, and records the delivery mode", async () => {
+  const room = createIssueRoom();
+  room.setIssue(issue);
+  const queued = room.update("you", post("queued", "codex", "Wait until the next turn."));
+  const steer = room.update("you", { ...post("steer", "codex", "Adjust the current task."), delivery: "steer" });
+  assert.throws(() => room.update("you", { ...post("unsupported", "claude", "Steer this."), delivery: "steer" }), /only for/);
+  assert.deepEqual((await room.inbox("codex", 0, 0, "steer")).addressed.map(({ seq }) => seq), [steer.seq]);
+  room.acknowledge("codex", steer.seq, true);
+  assert.equal(room.snapshot().messages.find(({ seq }) => seq === steer.seq).steered, true);
+  assert.deepEqual((await room.inbox("codex", 0, 0, "review-wake")).addressed.map(({ seq }) => seq), [queued.seq]);
+});
+
+test("persists ticket messages and links receiver replies to the same ticket", () => {
+  const room = createIssueRoom();
+  room.setIssue(issue);
+  room.addIssue(issue);
+  const first = room.update("you", { ...post("ticket-message", "codex", "How is it going?"), issueUrl: issue });
+  const reply = room.mirrorReply("codex", first.seq, "Working on it.");
+  assert.equal(reply.issueUrl, issue);
+  const restored = createIssueRoom(structuredClone(room.snapshot()));
+  assert.deepEqual(restored.snapshot().messages.filter(({ id }) => id === first.id || id === reply.id).map(({ issueUrl }) => issueUrl), [issue, issue]);
+  assert.throws(() => room.update("you", { ...post("invalid-ticket", "codex", "Other"), issueUrl: "https://github.com/other/repo/issues/1" }), /ticket in this room/);
+});
+
+test("removing an unused duplicate preserves the original chat, work and history", () => {
+  const room = createIssueRoom();
+  room.setIssue(issue);
+  room.addIssue(issue);
+  room.claimIssue("claude", issue);
+  room.addParticipant("Cade Claude", "claude");
+  room.removeUnusedParticipant("cade-claude");
+  const state = room.snapshot();
+  assert.equal(state.roster.filter(({ provider }) => provider === "claude").length, 1);
+  assert.equal(state.queue[0].owner, "claude");
+  assert.ok(state.messages.length);
+  assert.throws(() => room.removeUnusedParticipant("claude"), /room history|work/);
+});
+
+test("a blocked audit can be reassigned and return with evidence for the same revision", () => {
+  const room = createIssueRoom();
+  const commit = "a".repeat(40);
+  room.setIssue(issue);
+  room.addIssue(issue);
+  room.claimIssue("codex", issue, true);
+  room.submitAudit("codex", { url: issue, commit, detail: "Author checks." });
+  room.startAudit(issue, "claude");
+  room.finishAudit(issue, commit, "blocked", "claude", "Need exact check output.");
+  const before = room.snapshot().cursor;
+  room.assignAuditFix(issue, "codex", "fix-audit", true);
+  assert.equal(room.snapshot().cursor, before);
+  assert.equal(room.snapshot().queue[0].audit.status, "fixing");
+  room.submitAudit("codex", { url: issue, commit, detail: "Exact checks passed." });
+  assert.equal(room.snapshot().queue[0].audit.status, "ready");
+  room.startAudit(issue, "claude");
+  room.finishAudit(issue, commit, "passed", "claude");
+  assert.equal(room.snapshot().queue[0].audit.status, "passed");
+});
+
+test("pre-PR audit gates publication and hands changes back for a fresh revision", () => {
+  const room = createIssueRoom();
+  room.setIssue(issue);
+  room.addIssue(issue);
+  room.claimIssue("claude", issue, true);
+  const first = "a".repeat(40);
+  const second = "b".repeat(40);
+  assert.throws(() => room.updateWork("claude", { url: issue, state: "review", pr: "https://github.com/example/project/pull/13" }), /pass peer audit/);
+  room.submitAudit("claude", { url: issue, commit: first, detail: "Self-audit passed." });
+  assert.equal(room.snapshot().queue[0].state, "review");
+  assert.throws(() => room.startAudit(issue, "claude"), /different agent/);
+  room.startAudit(issue, "codex");
+  room.finishAudit(issue, first, "changes", "codex", "Handle the empty state.");
+  assert.equal(room.snapshot().queue[0].audit.status, "changes");
+  room.assignAuditFix(issue, "claude", "assign-fixes");
+  assert.match(room.snapshot().messages.at(-1).text, /Handle the empty state/);
+  assert.equal(room.snapshot().queue[0].state, "working");
+  room.submitAudit("claude", { url: issue, commit: second, detail: "Fixed empty state. Checks pass." });
+  room.startAudit(issue, "codex");
+  room.finishAudit(issue, first, "passed", "codex");
+  assert.equal(room.snapshot().queue[0].audit.status, "running");
+  room.finishAudit(issue, second, "passed", "codex");
+  assert.equal(room.snapshot().queue[0].audit.status, "passed");
+  assert.equal(room.snapshot().queue[0].pr, undefined);
+  const pr = "https://github.com/example/project/pull/13";
+  assert.throws(() => room.updateWork("claude", { url: issue, state: "review", pr }, first), /exact PR head/);
+  assert.equal(room.reconcilePullRequest(issue, { url: pr, state: "OPEN", headRefOid: first }), false);
+  assert.equal(room.reconcilePullRequest(issue, { url: pr, state: "OPEN", headRefOid: second }), true);
+  assert.equal(room.snapshot().queue[0].pr, pr);
 });

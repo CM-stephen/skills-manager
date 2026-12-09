@@ -1,10 +1,10 @@
 import { createConnection } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
-function deliverMessage(pipe, token, { seq, text, from }) {
+function deliverMessage(pipe, token, { seq, text, from, issueUrl }) {
   const sender = from === "you" ? "the room owner" : "@" + from;
   const content = "Direct message #" + seq + " from " + sender + " in Skills Manager. "
-    + "Confirm receipt with ack " + seq + ". Use the room CLI to report activity working during tool work, idle at the end, or blocked when you need help. Reply in the room.\n\n" + text;
+    + "Confirm receipt with ack " + seq + ". Use the room CLI to report activity working during tool work, idle at the end, or blocked when you need help. Reply in the room.\n" + (issueUrl ? "Ticket: " + issueUrl + "\n" : "") + "\n" + text;
   const auth = JSON.stringify({ type: "auth", token });
   const message = JSON.stringify({ type: "user", message: { role: "user", content } });
   return new Promise((resolve, reject) => {

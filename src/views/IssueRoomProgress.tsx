@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Copy, ExternalLink, RefreshCw } from "lucide-react";
-import { recapBullets } from "../lib/issueRoomRecap";
+
 
 type WorkState = "queued" | "working" | "review" | "waiting" | "done";
 export type RoomActivity = {
@@ -13,162 +13,44 @@ export type RoomActivity = {
   pr?: string;
 };
 
-type ScrumMessage = {
-  seq: number;
-  timestamp: string;
-  from: string;
-  kind: "message" | "question" | "review" | "result";
-  state?: WorkState;
-  text: string;
-};
-
-const dateFormat = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
 const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const cutoffFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 const linkStyle = "font-medium text-emerald-700 underline decoration-current/40 underline-offset-2 hover:decoration-current dark:text-emerald-300";
-const stateLabel: Record<WorkState, string> = {
-  queued: "Queued",
-  working: "In progress",
-  review: "In review",
-  waiting: "Blocked",
-  done: "Done",
-};
 
-type ScrumEntry =
-  | { type: "ticket"; activity: RoomActivity }
-  | { type: "message"; message: ScrumMessage };
-
-function entryTimestamp(entry: ScrumEntry) {
-  return entry.type === "ticket" ? entry.activity.timestamp : entry.message.timestamp;
-}
-
-function describeEntry(entry: ScrumEntry) {
-  const actor = entry.type === "ticket" ? entry.activity.actor : entry.message.from;
-  const state = entry.type === "ticket" ? entry.activity.state : entry.message.state;
-  const label = state ? stateLabel[state] : entry.type === "message" && entry.message.kind === "review"
-    ? "Review requested" : "Worker result";
-  return { actor, state, label };
-}
-
-function recapSummary(entry: ScrumEntry) {
-  const text = entry.type === "ticket" ? entry.activity.detail ?? "" : entry.message.text;
-  const references = entry.type === "ticket"
-    ? [entry.activity.issueUrl, entry.activity.pr].filter(Boolean)
-    : [...new Set(text.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/\d+/g) ?? [])];
-  return { text, references, bullets: recapBullets(text) };
-}
-
-export function ScrumProgress({ activity, messages, names, renderMessage }: {
+export function ScrumProgress({ activity, queue, pulls }: {
   activity: RoomActivity[];
-  messages: ScrumMessage[];
-  names: Record<string, string>;
-  renderMessage: (text: string) => ReactNode;
+  queue: { state: WorkState; audit?: { status: string }; pr?: string }[];
+  pulls?: { openedToday: number; mergedToday: number; open: number };
 }) {
-  const [blockersOnly, setBlockersOnly] = useState(false);
-  const [copyStatus, setCopyStatus] = useState<{ day: string; copied: boolean } | null>(null);
-  const entries: ScrumEntry[] = [
-    ...activity.map((item): ScrumEntry => ({ type: "ticket", activity: item })),
-    ...messages.filter(({ state, kind }) => state || kind === "review" || kind === "result")
-      .map((message): ScrumEntry => ({ type: "message", message })),
+  const [copied, setCopied] = useState(false);
+  const today = new Date().toDateString();
+  const touched = new Set(activity.filter(({ timestamp }) => new Date(timestamp).toDateString() === today).map(({ issueUrl }) => issueUrl)).size;
+  const count = (state: WorkState) => queue.filter((ticket) => ticket.state === state).length;
+  const needsFix = queue.filter(({ audit }) => audit?.status === "changes" || audit?.status === "blocked").length;
+  const ready = queue.filter(({ audit, pr }) => !pr && audit?.status === "passed").length;
+  const lines = [
+    pulls ? "PRs today: " + pulls.openedToday + " opened, " + pulls.mergedToday + " merged. " + pulls.open + " currently open." : "PR counts unavailable.",
+    "Tickets: " + touched + " updated today, " + count("working") + " in progress, " + count("queued") + " queued.",
+    "Review: " + (count("review") - needsFix - ready) + " in queue, " + ready + " ready to open a PR, " + needsFix + " audits need attention.",
+    ...(count("waiting") ? ["Other blockers: " + count("waiting") + "."] : []),
   ];
-  const days = new Map<string, ScrumEntry[]>();
-  for (const entry of entries.sort((a, b) => Date.parse(entryTimestamp(b)) - Date.parse(entryTimestamp(a)))) {
-    const { state } = describeEntry(entry);
-    if (blockersOnly && state !== "waiting") continue;
-    const date = new Date(entryTimestamp(entry));
-    if (!Number.isFinite(date.getTime())) continue;
-    const day = dateFormat.format(date);
-    const group = days.get(day);
-    if (group) group.push(entry);
-    else days.set(day, [entry]);
-  }
-
-  async function copyDay(day: string, updates: ScrumEntry[]) {
-    const lines = updates.map((entry) => {
-      const { actor, label } = describeEntry(entry);
-      const summary = recapSummary(entry);
-      const title = (names[actor] ?? actor) + " · " + label;
-      return ["- " + [title, ...summary.references, summary.bullets[0]].filter(Boolean).join(" · "),
-        ...summary.bullets.slice(1).map((bullet) => "  - " + bullet)].join("\n");
-    });
-    try {
-      await navigator.clipboard.writeText([day, "", ...lines].join("\n"));
-      setCopyStatus({ day, copied: true });
-    } catch {
-      setCopyStatus({ day, copied: false });
-    }
-  }
-
-  return (
-    <section className="min-w-0" aria-labelledby="room-scrum-title">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-4 py-3 sm:px-5">
-        <h2 id="room-scrum-title" className="text-[14px] font-semibold text-primary">Daily recap</h2>
-        <label className="flex min-h-11 cursor-pointer items-center gap-2 text-[13px] text-secondary sm:min-h-9">
-          <input type="checkbox" checked={blockersOnly} onChange={(event) => setBlockersOnly(event.target.checked)}
-            className="size-4 accent-emerald-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" />
-          Blockers only
-        </label>
-      </div>
-      {days.size === 0 ? (
-        <p className="px-4 py-5 text-[13px] text-muted sm:px-5">
-          {blockersOnly ? "No blockers have been posted." : "Ticket changes and status updates will appear here."}
-        </p>
-      ) : (
-        <div className="divide-y divide-border-subtle">
-          {[...days].map(([day, updates]) => (
-            <section key={day} aria-label={day} className="px-4 py-4 sm:px-5">
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                <h3 className="text-[14px] font-semibold text-primary">{day}</h3>
-                <button type="button" aria-label={"Copy update for " + day}
-                  className="inline-flex min-h-11 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-accent-light hover:underline focus-visible:ring-2 focus-visible:ring-accent sm:min-h-8"
-                  onClick={() => void copyDay(day, updates)}>
-                  <Copy aria-hidden="true" className="size-3.5" /> Copy recap
-                </button>
-              </div>
-              {copyStatus?.day === day && <p role="status" className="text-[12px] text-muted">{copyStatus.copied ? "Update copied." : "Could not copy the update."}</p>}
-              <ul className="mt-1 divide-y divide-border-subtle">
-                {updates.map((entry, index) => {
-                  const timestamp = entryTimestamp(entry);
-                  const { actor, state, label } = describeEntry(entry);
-                  const { text, bullets } = recapSummary(entry);
-                  return (
-                    <li key={entry.type === "message" ? "message-" + entry.message.seq : "ticket-" + timestamp + "-" + index} className="py-3 last:pb-0">
-                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-[12px]">
-                        <span className="font-semibold text-secondary">{names[actor] ?? actor}</span>
-                        <span className={state === "waiting" ? "font-semibold text-amber-800 dark:text-amber-300" : "text-muted"}>{label}</span>
-                        <time className="ml-auto whitespace-nowrap text-muted" dateTime={timestamp}>{timeFormat.format(new Date(timestamp))}</time>
-                      </div>
-                      {entry.type === "ticket" && (
-                        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[13px]">
-                          <a href={entry.activity.issueUrl} target="_blank" rel="noreferrer" className={"break-words " + linkStyle}>{entry.activity.label}</a>
-                          {entry.activity.pr && <a href={entry.activity.pr} target="_blank" rel="noreferrer" className={linkStyle}>{entry.activity.pr.replace(/^.*\/pull\/(\d+)$/, "PR #$1")}</a>}
-                        </div>
-                      )}
-                      {bullets.length > 0 && (
-                        <ul className="mt-1 list-disc space-y-0.5 pl-4 text-secondary">
-                          {bullets.map((bullet) => <li key={bullet}>{renderMessage(bullet)}</li>)}
-                        </ul>
-                      )}
-                      {text && (bullets.length > 1 || bullets[0] !== text.trim()) && (
-                        <details className="mt-1">
-                          <summary className="min-h-8 cursor-pointer py-1.5 text-[12px] text-muted hover:text-secondary">Full update</summary>
-                          {renderMessage(text)}
-                        </details>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          ))}
-        </div>
-      )}
-    </section>
-  );
+  return <section className="px-4 py-3" aria-label="Scrum summary">
+    <p className="text-[13px] font-semibold text-primary">{shortDate.format(new Date())}</p>
+    <ul className="mt-2 list-disc space-y-1.5 pl-4 text-[13px] leading-5 text-secondary">
+      {lines.map((line) => <li key={line}>{line}</li>)}
+    </ul>
+    <button type="button" className="app-button-secondary mt-3 min-h-11 sm:min-h-8" onClick={async () => {
+      try { await navigator.clipboard.writeText(lines.join("\n")); setCopied(true); }
+      catch { setCopied(false); }
+    }}><Copy aria-hidden="true" className="size-3.5" /> {copied ? "Copied" : "Copy scrum update"}</button>
+  </section>;
 }
+type PullFollowUp = { id: string; label: string };
 
 type PullRequest = {
+  owner?: string;
+  followUps?: PullFollowUp[];
   number: number;
   title: string;
   url: string;
@@ -195,6 +77,7 @@ type PullRequests = {
   merged: PullRequest[];
   stale?: boolean;
   warning?: string;
+  sent?: string[];
 };
 
 const pullFilters = [
@@ -205,7 +88,7 @@ const pullFilters = [
 type PullFilter = typeof pullFilters[number]["id"];
 
 const prStateText: Record<PullFilter, string> = {
-  open: "No open pull requests.",
+  open: "No open pull requests linked to room work.",
   attention: "No open pull requests have reported follow-up.",
   merged: "No pull requests merged in this period.",
 };
@@ -215,6 +98,8 @@ function isPullRequest(value: unknown): value is PullRequest {
     && "number" in value && typeof value.number === "number"
     && "title" in value && typeof value.title === "string"
     && "url" in value && typeof value.url === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(value.url)
+    && (!("owner" in value) || typeof value.owner === "string")
+    && (!("followUps" in value) || (Array.isArray(value.followUps) && value.followUps.every(isPullFollowUp)))
     && "author" in value && (value.author === null || typeof value.author === "string")
     && "isDraft" in value && typeof value.isDraft === "boolean"
     && "updatedAt" in value && typeof value.updatedAt === "string" && Number.isFinite(Date.parse(value.updatedAt))
@@ -230,12 +115,17 @@ function isPullRequest(value: unknown): value is PullRequest {
     && (!("checks" in value) || value.checks === null || typeof value.checks === "string");
 }
 
+function isPullFollowUp(value: unknown): value is PullFollowUp {
+  return typeof value === "object" && value !== null
+    && "id" in value && typeof value.id === "string" && "label" in value && typeof value.label === "string";
+}
+
 function followUp(pr: PullRequest): string[] {
   return [
-    (pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY") && "Merge conflict",
-    (pr.checks === "FAILURE" || pr.checks === "ERROR") && "Checks failed",
-    pr.reviewDecision === "CHANGES_REQUESTED" && "Changes requested",
-    pr.unresolvedThreads && "Unresolved threads",
+    !pr.followUps && (pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY") && "Merge conflict",
+    !pr.followUps && ["FAILURE", "ERROR"].some((state) => state === pr.checks) && "Checks failed",
+    !pr.followUps && pr.reviewDecision === "CHANGES_REQUESTED" && "Changes requested",
+    !pr.followUps && pr.unresolvedThreads && "Unresolved threads",
     pr.moreThreads && !pr.unresolvedThreads && "More review threads",
     pr.reviewDecision === "REVIEW_REQUIRED" && "Required review pending",
     pr.mergeState === "BEHIND" && "Update branch",
@@ -251,6 +141,7 @@ function isPullRequestBoard(value: unknown): value is PullRequests {
     && "mergedSince" in value && typeof value.mergedSince === "string" && Number.isFinite(Date.parse(value.mergedSince))
     && "open" in value && Array.isArray(value.open) && value.open.every(isPullRequest)
     && "merged" in value && Array.isArray(value.merged) && value.merged.every(isPullRequest)
+    && (!("sent" in value) || (Array.isArray(value.sent) && value.sent.every((id) => typeof id === "string")))
     && (!("stale" in value) || typeof value.stale === "boolean")
     && (!("warning" in value) || typeof value.warning === "string");
 }
@@ -261,7 +152,26 @@ type PullLoad =
   | { state: "error"; error: string; data?: PullRequests };
 type PullScope = "open" | "merged";
 
-export function PullRequestProgress({ token, agentNames }: { token: string; agentNames: Map<string, string> }) {
+export function PullRequestProgress({ token, agentNames, embedded = false, onInspect, onItems, onSendFollowUp, linkedOwners }: {
+  token: string;
+  agentNames: Record<string, string>;
+  linkedOwners: ReadonlyMap<string, string>;
+  embedded?: boolean;
+  onInspect?: (event: MouseEvent<HTMLAnchorElement>, url: string) => void;
+  onItems?: (items: PullRequest[]) => void;
+  onSendFollowUp: (url: string, event: string) => Promise<unknown>;
+}) {
+  const [sent, setSent] = useState<Record<string, { state: "sending" | "sent" } | { state: "error"; message: string }>>({});
+
+  async function sendFollowUp(url: string, id: string) {
+    setSent((current) => ({ ...current, [id]: { state: "sending" } }));
+    try {
+      await onSendFollowUp(url, id);
+      setSent((current) => ({ ...current, [id]: { state: "sent" } }));
+    } catch (error) {
+      setSent((current) => ({ ...current, [id]: { state: "error", message: error instanceof Error ? error.message : "Could not send the follow-up." } }));
+    }
+  }
   const [filter, setFilter] = useState<PullFilter>("attention");
   const [limit, setLimit] = useState(30);
   const [refresh, setRefresh] = useState({ open: 0, merged: 0 });
@@ -273,8 +183,9 @@ export function PullRequestProgress({ token, agentNames }: { token: string; agen
 
   useEffect(() => {
     const controller = new AbortController();
-    const force = cycle > settledRefresh.current[scope];
+    let timer: number | undefined;
     async function load() {
+      const force = cycle > settledRefresh.current[scope];
       try {
         const response = await fetch("/api/room/pull-requests?scope=" + scope + (force ? "&refresh=1" : ""), {
           headers: { Authorization: "Bearer " + token },
@@ -295,25 +206,44 @@ export function PullRequestProgress({ token, agentNames }: { token: string; agen
           setBoards((current) => ({ ...current, [scope]: { state: "error", data: current[scope].data, error: error instanceof Error ? error.message : "Could not load pull requests." } }));
         }
       } finally {
-        if (!controller.signal.aborted) settledRefresh.current[scope] = cycle;
+        if (!controller.signal.aborted) {
+          settledRefresh.current[scope] = cycle;
+          if (scope === "open") timer = window.setTimeout(() => {
+            if (document.visibilityState === "visible") void load();
+          }, 60000);
+        }
       }
     }
     void load();
-    return () => controller.abort();
+    function resume() {
+      if (scope !== "open" || document.visibilityState !== "visible" || timer === undefined) return;
+      window.clearTimeout(timer);
+      timer = undefined;
+      void load();
+    }
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+    };
   }, [cycle, scope, token]);
 
   const pullRequests = board.data;
-  const open = boards.open.data?.open ?? [];
-  const merged = boards.merged.data?.merged ?? [];
-  const attention = open.filter((pr) => followUp(pr).length);
+  const open = boards.open.data?.open.filter(({ url }) => linkedOwners.has(url.toLowerCase())) ?? [];
+  const merged = boards.merged.data?.merged.filter(({ url }) => linkedOwners.has(url.toLowerCase())) ?? [];
+  useEffect(() => {
+    onItems?.([...(boards.open.data?.open ?? []), ...(boards.merged.data?.merged ?? [])]);
+  }, [boards, onItems]);
+  const attention = open.filter((pr) => pr.followUps?.length || followUp(pr).length);
   const lists: Record<PullFilter, PullRequest[]> = { attention, open, merged };
   const active = lists[filter];
 
   return (
-    <section className="app-panel mt-4 min-w-0" aria-labelledby="room-pull-title">
+    <section className={embedded ? "min-w-0 max-h-[65dvh] overflow-y-auto border-t border-border-subtle" : "app-panel mt-4 min-w-0"} aria-labelledby="room-pull-title">
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border-subtle px-4 py-3 sm:px-5">
         <div className="min-w-0">
-          <h2 id="room-pull-title" className="text-[17px] font-semibold text-primary">Pull requests</h2>
+          <h2 id="room-pull-title" className={embedded ? "sr-only" : "text-[17px] font-semibold text-primary"}>Pull requests</h2>
           {pullRequests && <p className="mt-0.5 break-words text-[13px] text-muted">{pullRequests.repository}</p>}
         </div>
         <button type="button" className="app-button-secondary min-h-11 gap-2 sm:min-h-9" disabled={board.state === "loading"}
@@ -350,14 +280,17 @@ export function PullRequestProgress({ token, agentNames }: { token: string; agen
         {pullRequests && !active.length && <p className="mt-3 text-[13px] text-muted">{prStateText[filter]}</p>}
         {!!active.length && (
           <ul className="mt-2 divide-y divide-border-subtle border-t border-border-subtle">
-            {active.slice(0, limit).map((pr) => (
+            {active.slice(0, limit).map((pr) => {
+              const owner = pr.owner ?? linkedOwners.get(pr.url.toLowerCase()) ?? "";
+              const ownerName = agentNames[owner] ?? owner;
+              return (
               <li key={pr.number} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3">
                 <div className="min-w-0 max-w-full">
-                  <a href={pr.url} target="_blank" rel="noreferrer" className={"break-words text-[14px] " + linkStyle}>
+                  <a href={pr.url} onClick={(event) => onInspect?.(event, pr.url)} target="_blank" rel="noreferrer" className={"break-words text-[14px] " + linkStyle}>
                     <span className="whitespace-nowrap">#{pr.number}</span> {pr.title}<ExternalLink aria-hidden="true" className="ml-1.5 inline size-3.5 align-text-bottom" />
                   </a>
                   <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 break-words text-[12px] text-muted">
-                    {agentNames.get(pr.url) && <span>{agentNames.get(pr.url)} · Room lead</span>}
+                    <span>{ownerName}</span>
                     {pr.isDraft && <span>Draft</span>}
                     {followUp(pr).map((status) => <span key={status} className="font-medium text-amber-800 dark:text-amber-300">{status}</span>)}
                     {pr.checks === "SUCCESS" && <span>Checks passed</span>}
@@ -368,8 +301,33 @@ export function PullRequestProgress({ token, agentNames }: { token: string; agen
                 <time className="shrink-0 whitespace-nowrap text-[12px] text-muted" dateTime={pr.mergedAt ?? pr.updatedAt}>
                   {pr.mergedAt ? "Merged " : "Updated "}{shortDate.format(new Date(pr.mergedAt ?? pr.updatedAt))}
                 </time>
+                {pr.followUps && pr.followUps.length > 0 && (
+                  <ul className="mt-2 w-full divide-y divide-border-subtle rounded-lg border border-border-subtle px-2.5">
+                    {pr.followUps.map(({ id, label }) => {
+                      const status = sent[id];
+                      const done = status?.state === "sent" || boards.open.data?.sent?.includes(id);
+                      return (
+                        <li key={id} className="py-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                            <span className="text-[12px] font-medium text-amber-800 dark:text-amber-300">{label}</span>
+                            {done ? <span role="status" className="text-[12px] text-muted">Queued for {ownerName}</span> : (
+                              <button type="button" aria-label={`Send to owner: ${label} on PR #${pr.number}`}
+                                className="app-button-secondary min-h-11 sm:min-h-8"
+                                disabled={status?.state === "sending" || board.state !== "ready" || pullRequests?.stale}
+                                onClick={() => void sendFollowUp(pr.url, id)}>
+                                {status?.state === "sending" ? "Sending…" : "Send to owner"}
+                              </button>
+                            )}
+                          </div>
+                          {status?.state === "error" && !done && <p role="alert" className="mt-1 text-[12px] text-amber-800 dark:text-amber-300">{status.message}</p>}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </li>
-            ))}
+              );
+            })}
           </ul>
         )}
         {active.length > limit && (
